@@ -96,6 +96,7 @@ var _ = BeforeSuite(func() {
 		Recorder:          mgr.GetEventRecorderFor("openclawinstance-controller"),
 		OperatorNamespace: "default",
 		NativeSidecars:    nativeSidecars,
+		APIReader:         mgr.GetAPIReader(),
 	}).SetupWithManager(mgr)
 	Expect(err).NotTo(HaveOccurred())
 
