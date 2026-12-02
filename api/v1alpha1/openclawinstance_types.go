@@ -293,7 +293,7 @@ type ConfigSpec struct {
 
 	// Format specifies the config file format.
 	// "json" (default) expects standard JSON. "json5" accepts JSON5 (comments, trailing commas).
-	// JSON5 is converted to standard JSON by the init container using npx json5.
+	// The operator converts JSON5 to standard JSON before enriching the configuration.
 	// JSON5 requires configMapRef (inline raw config must be valid JSON).
 	// +kubebuilder:validation:Enum=json;json5
 	// +kubebuilder:default="json"
