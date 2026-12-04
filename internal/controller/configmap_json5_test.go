@@ -33,6 +33,38 @@ import (
 	"github.com/paperclipinc/openclaw-operator/internal/resources"
 )
 
+func TestNormalizeExternalConfigJSON5Unicode(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "BMP escape", input: `\u0041`, want: "A"},
+		{name: "escape followed by a hex character", input: `\u0041A`, want: "AA"},
+		{name: "surrogate pair", input: `\uD83D\uDE00`, want: "😀"},
+		{name: "literal escape", input: `\\u0041`, want: `\u0041`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			input := []byte(`{messages: {responsePrefix: '` + tt.input + `',},}`)
+			normalized, err := normalizeExternalConfig(input, resources.ConfigFormatJSON5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var config struct {
+				Messages struct {
+					ResponsePrefix string `json:"responsePrefix"`
+				} `json:"messages"`
+			}
+			if err := json.Unmarshal(normalized, &config); err != nil {
+				t.Fatal(err)
+			}
+			if got := config.Messages.ResponsePrefix; got != tt.want {
+				t.Errorf("responsePrefix = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestReconcileConfigMapJSON5(t *testing.T) {
 	const origin = "https://review.example.test"
 	const explicitOrigin = "https://explicit.example.test"
@@ -51,7 +83,12 @@ func TestReconcileConfigMapJSON5(t *testing.T) {
 			config: `{
 				// User-owned configuration.
 				gateway: {mode: 'local',},
-				example: {number: 0x10, nonFinite: [NaN, Infinity, -Infinity,],},
+				example: {
+					number: 0x10,
+					largeHex: 0x10000000000000000,
+					nonFinite: [NaN, Infinity, -Infinity,],
+					unicode: ['\u0041', '\u0041A', '\uD83D\uDE00',],
+				},
 			}`,
 			wantOrigins: []string{"http://127.0.0.1:18789", "http://localhost:18789", origin},
 			wantProxies: []string{loopback},
@@ -133,6 +170,8 @@ func TestReconcileConfigMapJSON5(t *testing.T) {
 				} `json:"gateway"`
 				Example struct {
 					Number    int        `json:"number"`
+					LargeHex  float64    `json:"largeHex"`
+					Unicode   []string   `json:"unicode"`
 					NonFinite []*float64 `json:"nonFinite"`
 				} `json:"example"`
 			}
@@ -149,8 +188,11 @@ func TestReconcileConfigMapJSON5(t *testing.T) {
 				t.Error("trusted-proxy configuration must not contain a gateway token")
 			}
 			if tt.name == "enriches JSON5 and preserves other fields" {
-				if config.Example.Number != 16 || !slices.Equal(config.Example.NonFinite, []*float64{nil, nil, nil}) {
+				if config.Example.Number != 16 || config.Example.LargeHex != 0x1p64 || !slices.Equal(config.Example.NonFinite, []*float64{nil, nil, nil}) {
 					t.Errorf("JSON5 numeric values did not normalize as expected: %+v", config.Example)
+				}
+				if want := []string{"A", "AA", "😀"}; !slices.Equal(config.Example.Unicode, want) {
+					t.Errorf("stored Unicode values = %q, want %q", config.Example.Unicode, want)
 				}
 			}
 		})

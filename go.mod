@@ -5,7 +5,6 @@ go 1.25.0
 require (
 	github.com/Masterminds/semver/v3 v3.4.0
 	github.com/gorilla/websocket v1.5.3
-	github.com/ofershap/json5 v0.0.0-20261114112316-e9ef8eaef481
 	github.com/onsi/ginkgo/v2 v2.23.4
 	github.com/onsi/gomega v1.37.0
 	github.com/prometheus/client_golang v1.22.0

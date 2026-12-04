@@ -21,9 +21,8 @@ import (
 	"errors"
 	"math"
 
-	"github.com/ofershap/json5"
-
 	"github.com/paperclipinc/openclaw-operator/internal/resources"
+	"github.com/paperclipinc/openclaw-operator/internal/third_party/json5"
 )
 
 // normalizeExternalConfig converts JSON5 before any logic that reads the configuration as JSON.
@@ -31,11 +30,12 @@ func normalizeExternalConfig(data []byte, format string) ([]byte, error) {
 	if format != resources.ConfigFormatJSON5 || len(data) == 0 {
 		return data, nil
 	}
-	var config map[string]any
-	if err := json5.Unmarshal(data, &config); err != nil {
+	value, err := json5.Parse(data)
+	if err != nil {
 		return nil, err
 	}
-	if config == nil {
+	config, ok := value.(map[string]any)
+	if !ok {
 		return nil, errors.New("config must be an object")
 	}
 	return json.Marshal(jsonCompatibleValue(config))
