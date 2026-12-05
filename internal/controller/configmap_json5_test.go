@@ -19,6 +19,7 @@ package controller
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -106,6 +107,11 @@ func TestReconcileConfigMapJSON5(t *testing.T) {
 		},
 		{name: "rejects malformed JSON5", config: `{gateway: }`, wantInvalid: true},
 		{name: "rejects non-object JSON5", config: `[1, 2,]`, wantInvalid: true},
+		{
+			name:        "rejects excessive JSON5 nesting",
+			config:      "{values:" + strings.Repeat("[", 256) + "0" + strings.Repeat("]", 256) + "}",
+			wantInvalid: true,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			scheme := runtime.NewScheme()

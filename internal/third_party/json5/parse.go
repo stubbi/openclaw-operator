@@ -6,6 +6,10 @@ import (
 	"strconv"
 )
 
+// Count open arrays and objects together to bound both decoding and the
+// later normalization and serialization of the resulting tree.
+const maxNestingDepth = 256
+
 type parser struct {
 	s *scanner
 }
@@ -13,7 +17,7 @@ type parser struct {
 // Parse decodes a JSON5 value and rejects trailing data.
 func Parse(data []byte) (any, error) {
 	p := &parser{s: newScanner(data)}
-	value, err := p.parseAny()
+	value, err := p.parseAny(0)
 	if err != nil {
 		return nil, err
 	}
@@ -26,8 +30,8 @@ func Parse(data []byte) (any, error) {
 	return value, nil
 }
 
-// parseAny parses one JSON5 value from the scanner.
-func (p *parser) parseAny() (any, error) {
+// parseAny parses one value with depth enclosing containers already open.
+func (p *parser) parseAny(depth int) (any, error) {
 	s := p.s
 	if err := s.skipSpace(); err != nil {
 		return nil, err
@@ -36,11 +40,14 @@ func (p *parser) parseAny() (any, error) {
 		return nil, s.errf("unexpected end of input")
 	}
 	r := s.peek()
+	if depth >= maxNestingDepth && (r == '{' || r == '[') {
+		return nil, s.errf("maximum nesting depth of %d exceeded", maxNestingDepth)
+	}
 	switch r {
 	case '{':
-		return p.parseObject()
+		return p.parseObject(depth + 1)
 	case '[':
-		return p.parseArray()
+		return p.parseArray(depth + 1)
 	case '\'', '"':
 		return s.scanString()
 	case 't':
@@ -97,7 +104,7 @@ func (p *parser) parseKeyword(kw string, val any) (any, error) {
 	return val, nil
 }
 
-func (p *parser) parseObject() (any, error) {
+func (p *parser) parseObject(depth int) (any, error) {
 	s := p.s
 	s.next() // {
 	obj := map[string]any{}
@@ -130,7 +137,7 @@ func (p *parser) parseObject() (any, error) {
 			return nil, s.errf("expected ':' after object key")
 		}
 		s.next()
-		v, err := p.parseAny()
+		v, err := p.parseAny(depth)
 		if err != nil {
 			return nil, err
 		}
@@ -157,7 +164,7 @@ func (p *parser) parseObject() (any, error) {
 	}
 }
 
-func (p *parser) parseArray() (any, error) {
+func (p *parser) parseArray(depth int) (any, error) {
 	s := p.s
 	s.next() // [
 	arr := []any{}
@@ -169,7 +176,7 @@ func (p *parser) parseArray() (any, error) {
 		return arr, nil
 	}
 	for {
-		v, err := p.parseAny()
+		v, err := p.parseAny(depth)
 		if err != nil {
 			return nil, err
 		}
