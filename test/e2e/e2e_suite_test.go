@@ -2158,26 +2158,22 @@ var _ = Describe("OpenClawInstance Controller", func() {
 		var namespace string
 
 		BeforeEach(func() {
-			namespace = "test-poststart-" + time.Now().Format("20060102150405")
-			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "test-poststart-"}}
 			Expect(k8sClient.Create(ctx, ns)).Should(Succeed())
+			namespace = ns.Name
+			DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, ns))).Should(Succeed()) })
 		})
 
-		AfterEach(func() {
-			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
-			_ = k8sClient.Delete(ctx, ns)
-		})
-
-		It("Should restore config via postStart hook after container restart", func() {
-			instanceName := "poststart-e2e"
-			podName := instanceName + "-0"
-
+		DescribeTable("Should restore config via postStart hook after container restart", func(configFormat string) {
 			if os.Getenv("E2E_SKIP_RESOURCE_VALIDATION") == "true" {
 				Skip("Skipping postStart validation in minimal mode")
 			}
 
-			// Disable all probes so the pod stays Running regardless of
-			// whether OpenClaw can fully start without API keys.
+			const instanceName = "poststart-e2e"
+			const podName = instanceName + "-0"
+			const configPath = "/home/openclaw/.openclaw/openclaw.json"
+			const origin = "https://review.example.test"
+
 			falseVal := false
 			instance := &openclawv1alpha1.OpenClawInstance{
 				ObjectMeta: metav1.ObjectMeta{
@@ -2192,6 +2188,8 @@ var _ = Describe("OpenClawInstance Controller", func() {
 						Repository: "ghcr.io/openclaw/openclaw",
 						Tag:        "latest",
 					},
+					Gateway: openclawv1alpha1.GatewaySpec{ControlUIOrigins: []string{origin}},
+					// Preserve the probe-free setup of the original postStart test.
 					Probes: &openclawv1alpha1.ProbesSpec{
 						Liveness:  &openclawv1alpha1.ProbeSpec{Enabled: &falseVal},
 						Readiness: &openclawv1alpha1.ProbeSpec{Enabled: &falseVal},
@@ -2199,130 +2197,111 @@ var _ = Describe("OpenClawInstance Controller", func() {
 					},
 				},
 			}
-
-			Expect(k8sClient.Create(ctx, instance)).Should(Succeed())
-
-			// Wait for the openclaw container to be Running.
-			// K8s does not set Running until the postStart hook completes,
-			// so the config file is guaranteed to exist by this point.
-			Eventually(func() bool {
-				pod := &corev1.Pod{}
-				if err := k8sClient.Get(ctx, types.NamespacedName{
-					Name: podName, Namespace: namespace,
-				}, pod); err != nil {
-					return false
+			if configFormat == resources.ConfigFormatJSON5 {
+				const sourceName = "external-config"
+				const sourceKey = "source.json5"
+				source := &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Name: sourceName, Namespace: namespace},
+					Data: map[string]string{
+						sourceKey: `{
+							// Origins and trusted proxies are supplied by the operator.
+							gateway: {mode: 'local',},
+						}`,
+					},
 				}
-				for _, cs := range pod.Status.ContainerStatuses {
-					if cs.Name == "openclaw" && cs.State.Running != nil {
-						return true
-					}
+				Expect(k8sClient.Create(ctx, source)).Should(Succeed())
+				instance.Spec.Config = openclawv1alpha1.ConfigSpec{
+					Format:    configFormat,
+					MergeMode: resources.ConfigMergeModeOverwrite,
+					ConfigMapRef: &openclawv1alpha1.ConfigMapKeySelector{
+						Name: sourceName,
+						Key:  sourceKey,
+					},
 				}
-				return false
-			}, 5*time.Minute, 5*time.Second).Should(BeTrue(),
-				"openclaw container should be Running")
-
-			// Verify config was written by the postStart hook.
-			// Use Eventually because kubectl exec may briefly fail even after
-			// the container status shows Running.
-			var out string
-			var err error
-			Eventually(func(g Gomega) {
-				out, err = kubectlExec(namespace, podName,
-					"cat", "/home/openclaw/.openclaw/openclaw.json")
-				g.Expect(err).NotTo(HaveOccurred(), "should read config file: %s", out)
-				g.Expect(out).To(ContainSubstring(`"loopback"`),
-					"config should contain gateway.bind=loopback from operator enrichment")
-			}, 1*time.Minute, 2*time.Second).Should(Succeed())
-
-			// Corrupt the config file on the PVC
-			_, err = kubectlExec(namespace, podName,
-				"sh", "-c", `echo '{"corrupted":true}' > /home/openclaw/.openclaw/openclaw.json`)
-			Expect(err).NotTo(HaveOccurred(), "should be able to write to PVC")
-
-			// Verify config is corrupted
-			out, err = kubectlExec(namespace, podName,
-				"cat", "/home/openclaw/.openclaw/openclaw.json")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(out).To(ContainSubstring("corrupted"),
-				"config should contain corrupted content")
-
-			// Record current restart count
-			pod := &corev1.Pod{}
-			Expect(k8sClient.Get(ctx, types.NamespacedName{
-				Name: podName, Namespace: namespace,
-			}, pod)).To(Succeed())
-			var prevRestarts int32
-			for _, cs := range pod.Status.ContainerStatuses {
-				if cs.Name == "openclaw" {
-					prevRestarts = cs.RestartCount
-					break
-				}
+				// Require the live gateway to pass its readiness probe as well.
+				instance.Spec.Probes = nil
 			}
 
-			// Crash the main process to trigger a container restart (not pod
-			// recreation). Init containers do NOT re-run on container restarts -
-			// only the postStart lifecycle hook runs again.
-			//
-			// Linux protects PID 1 from SIGKILL sent within the same PID
-			// namespace, so "kill -9 1" silently fails. Instead we:
-			// 1. Try to find PID 1's child (works when tini/dumb-init wraps the app)
-			//    and SIGKILL the child (not PID 1, so kernel allows it).
-			// 2. Fall back to SIGTERM to PID 1 (delivered if the app registered a
-			//    handler, which Node.js/libuv does).
+			Expect(k8sClient.Create(ctx, instance)).Should(Succeed())
+			DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, instance))).Should(Succeed()) })
+
+			podKey := types.NamespacedName{Name: podName, Namespace: namespace}
+			readReadyContainer := func(g Gomega) (types.UID, corev1.ContainerStatus) {
+				pod := &corev1.Pod{}
+				g.Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
+				var status corev1.ContainerStatus
+				g.Expect(pod.Status.ContainerStatuses).To(ContainElement(HaveField("Name", "openclaw"), &status))
+				g.Expect(status.State.Running).NotTo(BeNil(), "openclaw container should be running")
+				g.Expect(status.Ready).To(BeTrue(), "openclaw container should be ready")
+				return pod.UID, status
+			}
+
+			type gatewayConfig struct {
+				Bind           string   `json:"bind"`
+				TrustedProxies []string `json:"trustedProxies"`
+				ControlUI      struct {
+					AllowedOrigins []string `json:"allowedOrigins"`
+				} `json:"controlUi"`
+			}
+			readGatewayConfig := func(g Gomega) gatewayConfig {
+				out, err := kubectlExec(namespace, podName, "cat", configPath)
+				g.Expect(err).NotTo(HaveOccurred(), "should read config from the gateway PVC")
+				var config struct {
+					Gateway gatewayConfig `json:"gateway"`
+				}
+				g.Expect(json.Unmarshal([]byte(out), &config)).To(Succeed())
+				return config.Gateway
+			}
+			expectEnrichedGatewayConfig := func(g Gomega) {
+				cfg := readGatewayConfig(g)
+				g.Expect(cfg.Bind).To(Equal("loopback"))
+				g.Expect(cfg.TrustedProxies).To(ContainElement("127.0.0.0/8"))
+				g.Expect(cfg.ControlUI.AllowedOrigins).To(ContainElement(origin))
+			}
+
+			By("reading the enriched runtime configuration after startup")
+			var podUID types.UID
+			var previousRestarts int32
+			Eventually(func(g Gomega) {
+				uid, status := readReadyContainer(g)
+				expectEnrichedGatewayConfig(g)
+				podUID = uid
+				previousRestarts = status.RestartCount
+			}, 5*time.Minute, 5*time.Second).Should(Succeed())
+
+			By("removing the injected fields from the PVC before restarting the container")
+			_, err := kubectlExec(namespace, podName, "node", "-e", `
+				const fs = require("node:fs");
+				const path = process.argv[1];
+				const config = JSON.parse(fs.readFileSync(path, "utf8"));
+				delete config.gateway.trustedProxies;
+				delete config.gateway.controlUi.allowedOrigins;
+				const editedPath = path + ".e2e";
+				fs.writeFileSync(editedPath, JSON.stringify(config), { mode: 0o600 });
+				fs.renameSync(editedPath, path);
+			`, configPath)
+			Expect(err).NotTo(HaveOccurred(), "should remove the injected fields from the PVC")
+			edited := readGatewayConfig(Default)
+			Expect(edited.TrustedProxies).To(BeNil())
+			Expect(edited.ControlUI.AllowedOrigins).To(BeNil())
+
+			By("restarting only the gateway container and checking that postStart restores both fields")
+			// Signal PID 1's child under tini/dumb-init. Fall back to SIGTERM
+			// for a standalone PID 1, which Linux protects against SIGKILL.
 			_, _ = kubectlExec(namespace, podName, "sh", "-c",
 				`cpid=$(cat /proc/1/task/*/children 2>/dev/null | tr ' ' '\n' | head -1); `+
 					`[ -n "$cpid" ] && kill -9 "$cpid" || kill 1`)
 
-			// Wait for restart count to increase
-			Eventually(func() int32 {
-				p := &corev1.Pod{}
-				if getErr := k8sClient.Get(ctx, types.NamespacedName{
-					Name: podName, Namespace: namespace,
-				}, p); getErr != nil {
-					return -1
-				}
-				for _, cs := range p.Status.ContainerStatuses {
-					if cs.Name == "openclaw" {
-						return cs.RestartCount
-					}
-				}
-				return -1
-			}, 2*time.Minute, 2*time.Second).Should(BeNumerically(">", prevRestarts),
-				"restart count should increase after killing main process")
-
-			// Wait for container to be Running again (postStart must complete first)
-			Eventually(func() bool {
-				p := &corev1.Pod{}
-				if getErr := k8sClient.Get(ctx, types.NamespacedName{
-					Name: podName, Namespace: namespace,
-				}, p); getErr != nil {
-					return false
-				}
-				for _, cs := range p.Status.ContainerStatuses {
-					if cs.Name == "openclaw" && cs.State.Running != nil {
-						return true
-					}
-				}
-				return false
-			}, 2*time.Minute, 2*time.Second).Should(BeTrue(),
-				"openclaw container should be Running after restart")
-
-			// Verify the postStart hook restored the config.
-			// Use Eventually because kubectl exec may briefly fail after a
-			// container restart even though the status already shows Running.
 			Eventually(func(g Gomega) {
-				out, err = kubectlExec(namespace, podName,
-					"cat", "/home/openclaw/.openclaw/openclaw.json")
-				g.Expect(err).NotTo(HaveOccurred(),
-					"should read config after restart: %s", out)
-				g.Expect(out).To(ContainSubstring(`"loopback"`),
-					"gateway.bind=loopback should be restored by postStart hook")
-				g.Expect(out).NotTo(ContainSubstring("corrupted"),
-					"corrupted content should be overwritten by postStart hook")
-			}, 1*time.Minute, 2*time.Second).Should(Succeed())
-
-			Expect(k8sClient.Delete(ctx, instance)).Should(Succeed())
-		})
+				uid, status := readReadyContainer(g)
+				g.Expect(uid).To(Equal(podUID), "the Pod must not be recreated")
+				g.Expect(status.RestartCount).To(BeNumerically(">", previousRestarts))
+				expectEnrichedGatewayConfig(g)
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
+		},
+			Entry("with the default configuration", ""),
+			Entry("with an external JSON5 ConfigMap (#660)", resources.ConfigFormatJSON5),
+		)
 	})
 
 	Context("When creating an instance with configMapRef (#136)", func() {

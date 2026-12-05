@@ -562,8 +562,8 @@ func buildInitContainers(instance *openclawv1alpha1.OpenClawInstance, externalWo
 			mounts = append(mounts, corev1.VolumeMount{Name: "config", MountPath: "/config"})
 		}
 
-		// Tmp mount for merge mode (node writes to /tmp/merged.json) or JSON5 mode (npx writes to /tmp/converted.json)
-		if instance.Spec.Config.MergeMode == ConfigMergeModeMerge || instance.Spec.Config.Format == ConfigFormatJSON5 {
+		// Tmp mount for merge mode (node writes to /tmp/merged.json)
+		if instance.Spec.Config.MergeMode == ConfigMergeModeMerge {
 			mounts = append(mounts, corev1.VolumeMount{Name: "init-tmp", MountPath: "/tmp"})
 		}
 
@@ -572,20 +572,20 @@ func buildInitContainers(instance *openclawv1alpha1.OpenClawInstance, externalWo
 			mounts = append(mounts, corev1.VolumeMount{Name: "workspace-init", MountPath: "/workspace-init", ReadOnly: true})
 		}
 
-		// Merge and JSON5 modes use the OpenClaw image (has Node.js + sh);
+		// Merge mode uses the OpenClaw image (has Node.js + sh);
 		// overwrite mode uses busybox (lightweight, only needs cp).
 		// Note: ghcr.io/jqlang/jq and ghcr.io/astral-sh/uv base tags are
 		// distroless (no shell), so we cannot use them with "sh -c".
 		initImage := ApplyRegistryOverride("docker.io/library/busybox:1.37", instance.Spec.Registry)
-		if instance.Spec.Config.MergeMode == ConfigMergeModeMerge || instance.Spec.Config.Format == ConfigFormatJSON5 {
+		if instance.Spec.Config.MergeMode == ConfigMergeModeMerge {
 			initImage = GetImage(instance)
 		}
 
-		// Merge and JSON5 modes use the OpenClaw image which needs writable rootfs and HOME env
+		// Merge mode uses the OpenClaw image which needs writable rootfs and HOME env
 		readOnlyRoot := true
 		var initEnv []corev1.EnvVar
 		initPullPolicy := corev1.PullIfNotPresent
-		if instance.Spec.Config.MergeMode == ConfigMergeModeMerge || instance.Spec.Config.Format == ConfigFormatJSON5 {
+		if instance.Spec.Config.MergeMode == ConfigMergeModeMerge {
 			readOnlyRoot = false
 			initEnv = []corev1.EnvVar{
 				{Name: "HOME", Value: "/tmp"},
@@ -748,7 +748,7 @@ func forcePathsJSON(instance *openclawv1alpha1.OpenClawInstance) string {
 func BuildInitScript(instance *openclawv1alpha1.OpenClawInstance, externalWorkspaceFiles map[string]string, additionalExternalFiles map[string]map[string]string, skillPacks *ResolvedSkillPacks) string {
 	var lines []string
 
-	// 1. Config handling — overwrite or merge, with optional JSON5 conversion
+	// 1. Config handling — overwrite or merge the operator-managed JSON
 	if key := configMapKey(instance); key != "" {
 		switch {
 		case instance.Spec.Config.MergeMode == ConfigMergeModeMerge:
@@ -784,11 +784,6 @@ func BuildInitScript(instance *openclawv1alpha1.OpenClawInstance, externalWorksp
 					`'`,
 				shellQuote(key),
 				shellQuote(forcePathsJSON(instance))))
-		case instance.Spec.Config.Format == ConfigFormatJSON5:
-			// JSON5 overwrite — convert to standard JSON via npx json5
-			lines = append(lines, fmt.Sprintf(
-				"npx -y json5 /config/%s > /tmp/converted.json && mv /tmp/converted.json /data/openclaw.json",
-				shellQuote(key)))
 		default:
 			// Overwrite (default) — operator-managed config always wins
 			lines = append(lines, fmt.Sprintf("cp /config/%s /data/openclaw.json", shellQuote(key)))
@@ -2826,8 +2821,8 @@ func buildVolumes(instance *openclawv1alpha1.OpenClawInstance, skillPacks *Resol
 		})
 	}
 
-	// Init-tmp volume for merge mode (node writes to /tmp/merged.json) or JSON5 mode (npx writes to /tmp/converted.json)
-	if instance.Spec.Config.MergeMode == ConfigMergeModeMerge || instance.Spec.Config.Format == ConfigFormatJSON5 {
+	// Init-tmp volume for merge mode (node writes to /tmp/merged.json)
+	if instance.Spec.Config.MergeMode == ConfigMergeModeMerge {
 		volumes = append(volumes, corev1.Volume{
 			Name: "init-tmp",
 			VolumeSource: corev1.VolumeSource{
@@ -3204,7 +3199,6 @@ func buildStartupProbe(instance *openclawv1alpha1.OpenClawInstance) *corev1.Prob
 // postStart lifecycle hook. It copies the operator-managed config from the
 // ConfigMap volume to the PVC on every container start, ensuring the config is
 // restored even after a container restart (where init containers don't re-run).
-// Returns "" for JSON5 format (requires npx, too slow for postStart).
 func buildConfigRestoreCommand(instance *openclawv1alpha1.OpenClawInstance) string {
 	key := configMapKey(instance)
 	if key == "" {
@@ -3239,10 +3233,6 @@ func buildConfigRestoreCommand(instance *openclawv1alpha1.OpenClawInstance) stri
 				`'`,
 			shellQuote(forcePathsJSON(instance)),
 			dst, src)
-	case instance.Spec.Config.Format == ConfigFormatJSON5:
-		// JSON5 conversion requires npx which is too slow for a postStart hook.
-		// Config is only restored on pod recreation (init container).
-		return ""
 	default:
 		// Overwrite (default) - operator-managed config always wins
 		return fmt.Sprintf("cp %s %s", src, dst)
