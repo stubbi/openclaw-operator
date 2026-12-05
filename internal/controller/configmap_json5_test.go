@@ -105,6 +105,8 @@ func TestReconcileConfigMapJSON5(t *testing.T) {
 			wantProxies:          []string{extraProxy, loopback},
 			wantTrustedProxyAuth: true,
 		},
+		{name: "rejects decimal digit escape", config: `{messages: {responsePrefix: '\1'}}`, wantInvalid: true},
+		{name: "rejects non-octal digit escape", config: `{messages: {responsePrefix: "\8"}}`, wantInvalid: true},
 		{name: "rejects malformed JSON5", config: `{gateway: }`, wantInvalid: true},
 		{name: "rejects non-object JSON5", config: `[1, 2,]`, wantInvalid: true},
 		{
@@ -150,6 +152,24 @@ func TestReconcileConfigMapJSON5(t *testing.T) {
 				}
 				if err := kubeClient.Get(t.Context(), key, managed); !apierrors.IsNotFound(err) {
 					t.Fatalf("expected no managed ConfigMap, got %v", err)
+				}
+
+				const previousConfig = `{"gateway":{"mode":"local"}}`
+				previous := &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+					Data:       map[string]string{"openclaw.json": previousConfig},
+				}
+				if err := kubeClient.Create(t.Context(), previous); err != nil {
+					t.Fatal(err)
+				}
+				if err := reconciler.reconcileConfigMap(t.Context(), instance, "test-token", nil); err == nil {
+					t.Fatal("expected reconciliation to reject invalid JSON5 with a managed ConfigMap")
+				}
+				if err := kubeClient.Get(t.Context(), key, managed); err != nil {
+					t.Fatal(err)
+				}
+				if managed.Data["openclaw.json"] != previousConfig {
+					t.Error("expected the last valid managed config to be preserved")
 				}
 				return
 			}

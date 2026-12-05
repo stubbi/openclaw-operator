@@ -292,8 +292,10 @@ func (s *scanner) scanString() (string, error) {
 				return "", err
 			}
 			b.WriteRune(rn)
+		case e >= '1' && e <= '9':
+			return "", s.errf("invalid decimal digit escape \\%c", e)
 		default:
-			// any other escaped char is the char itself
+			// Other non-escape characters represent themselves.
 			s.next()
 			b.WriteRune(e)
 		}

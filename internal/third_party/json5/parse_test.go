@@ -54,3 +54,34 @@ func TestParseNestingLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestParseRejectsDecimalDigitEscapes(t *testing.T) {
+	for _, quote := range []string{"'", "\""} {
+		for _, digit := range "123456789" {
+			input := quote + "\\" + string(digit) + quote
+			var syntaxErr *SyntaxError
+			if value, err := Parse([]byte(input)); !errors.As(err, &syntaxErr) {
+				t.Errorf("Parse(%q) = (%v, %v), want a syntax error", input, value, err)
+			}
+		}
+	}
+}
+
+func TestParseKeepsValidStringEscapes(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{input: "'\\0'", want: "\x00"},
+		{input: "'\\q'", want: "q"},
+		{input: "'\\\\1'", want: "\\1"},
+		{input: "'\\x31'", want: "1"},
+	} {
+		if got, err := Parse([]byte(tc.input)); err != nil || got != tc.want {
+			t.Errorf("Parse(%q) = (%q, %v), want %q", tc.input, got, err, tc.want)
+		}
+	}
+	if value, err := Parse([]byte("'\\01'")); err == nil {
+		t.Errorf("expected a zero escape followed by a digit to fail, got %q", value)
+	}
+}
