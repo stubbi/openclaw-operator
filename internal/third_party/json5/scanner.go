@@ -231,7 +231,8 @@ func (s *scanner) scanString() (string, error) {
 		if r == quote {
 			return b.String(), nil
 		}
-		if isLineTerminator(r) {
+		// JSON5 section 5.2 permits literal U+2028 and U+2029 in strings.
+		if r == '\n' || r == '\r' {
 			return "", s.errf("unescaped line terminator in string")
 		}
 		if r != '\\' {

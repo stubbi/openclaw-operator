@@ -85,3 +85,40 @@ func TestParseKeepsValidStringEscapes(t *testing.T) {
 		t.Errorf("expected a zero escape followed by a digit to fail, got %q", value)
 	}
 }
+
+func TestParseLineSeparatorsInStrings(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		separator    string
+		allowLiteral bool
+	}{
+		{name: "LF", separator: "\n"},
+		{name: "CR", separator: "\r"},
+		{name: "CRLF", separator: "\r\n"},
+		{name: "Unicode line separator", separator: "\u2028", allowLiteral: true},
+		{name: "Unicode paragraph separator", separator: "\u2029", allowLiteral: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, quote := range []string{"'", "\""} {
+				want := "first" + tc.separator + "second"
+				input := quote + want + quote
+				got, err := Parse([]byte(input))
+				if tc.allowLiteral {
+					if err != nil || got != want {
+						t.Errorf("Parse(%q) = (%#v, %v), want %q", input, got, err, want)
+					}
+				} else {
+					var syntaxErr *SyntaxError
+					if !errors.As(err, &syntaxErr) {
+						t.Errorf("Parse(%q) = (%#v, %v), want a syntax error", input, got, err)
+					}
+				}
+
+				continuation := quote + "first\\" + tc.separator + "second" + quote
+				if value, err := Parse([]byte(continuation)); err != nil || value != "firstsecond" {
+					t.Errorf("Parse(%q) = (%#v, %v), want firstsecond", continuation, value, err)
+				}
+			}
+		})
+	}
+}

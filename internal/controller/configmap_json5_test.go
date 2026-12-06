@@ -71,6 +71,8 @@ func TestReconcileConfigMapJSON5(t *testing.T) {
 	const explicitOrigin = "https://explicit.example.test"
 	const loopback = "127.0.0.0/8"
 	const extraProxy = "192.0.2.1"
+	const separatorValues = "'first\u2028second', \"first\u2028second\", " +
+		"'first\u2029second', \"first\u2029second\""
 	for _, tt := range []struct {
 		name                 string
 		config               string
@@ -89,6 +91,7 @@ func TestReconcileConfigMapJSON5(t *testing.T) {
 					largeHex: 0x10000000000000000,
 					nonFinite: [NaN, Infinity, -Infinity,],
 					unicode: ['\u0041', '\u0041A', '\uD83D\uDE00',],
+					separators: [` + separatorValues + `],
 				},
 			}`,
 			wantOrigins: []string{"http://127.0.0.1:18789", "http://localhost:18789", origin},
@@ -195,10 +198,11 @@ func TestReconcileConfigMapJSON5(t *testing.T) {
 					} `json:"controlUi"`
 				} `json:"gateway"`
 				Example struct {
-					Number    int        `json:"number"`
-					LargeHex  float64    `json:"largeHex"`
-					Unicode   []string   `json:"unicode"`
-					NonFinite []*float64 `json:"nonFinite"`
+					Number     int        `json:"number"`
+					LargeHex   float64    `json:"largeHex"`
+					Unicode    []string   `json:"unicode"`
+					Separators []string   `json:"separators"`
+					NonFinite  []*float64 `json:"nonFinite"`
 				} `json:"example"`
 			}
 			if err := json.Unmarshal([]byte(managed.Data["openclaw.json"]), &config); err != nil {
@@ -219,6 +223,10 @@ func TestReconcileConfigMapJSON5(t *testing.T) {
 				}
 				if want := []string{"A", "AA", "😀"}; !slices.Equal(config.Example.Unicode, want) {
 					t.Errorf("stored Unicode values = %q, want %q", config.Example.Unicode, want)
+				}
+				wantSeparators := []string{"first\u2028second", "first\u2028second", "first\u2029second", "first\u2029second"}
+				if !slices.Equal(config.Example.Separators, wantSeparators) {
+					t.Errorf("stored separator values = %q, want %q", config.Example.Separators, wantSeparators)
 				}
 			}
 		})
