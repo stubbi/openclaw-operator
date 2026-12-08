@@ -131,6 +131,10 @@ func (v *OpenClawInstanceValidator) validate(instance *openclawv1alpha1.OpenClaw
 		warnings = append(warnings, "runAsNonRoot is set to false - this allows running as root which is a security risk")
 	}
 
+	// 2b. Warn about omitFSGroup settings that have no effect or leave the
+	// data volume unwritable
+	warnings = append(warnings, validateOmitFSGroup(instance)...)
+
 	// 3. Warn if NetworkPolicy is disabled
 	if instance.Spec.Security.NetworkPolicy.Enabled != nil &&
 		!*instance.Spec.Security.NetworkPolicy.Enabled {
@@ -629,6 +633,30 @@ func validatePluginName(name string) error {
 }
 
 // validateProviderKeys checks whether any known AI provider API keys are configured.
+// validateOmitFSGroup warns when omitFSGroup is combined with settings it
+// ignores, or when nothing hands the data volume root to the gateway UID.
+func validateOmitFSGroup(instance *openclawv1alpha1.OpenClawInstance) admission.Warnings {
+	if !resources.IsFSGroupOmitted(instance) {
+		return nil
+	}
+	var warnings admission.Warnings
+	psc := instance.Spec.Security.PodSecurityContext
+	// The CRD defaults fsGroup to 1000, so only a different value is a user choice.
+	if psc.FSGroup != nil && *psc.FSGroup != 1000 {
+		warnings = append(warnings, fmt.Sprintf("security.podSecurityContext.fsGroup %d is ignored because omitFSGroup is true", *psc.FSGroup))
+	}
+	if psc.FSGroupChangePolicy != nil {
+		warnings = append(warnings, "security.podSecurityContext.fsGroupChangePolicy is ignored because omitFSGroup is true")
+	}
+	if resources.IsPersistenceEnabled(instance) && !resources.IsDataOwnershipFixEnabled(instance) {
+		uid, gid := resources.DataOwnerIDs(instance)
+		warnings = append(warnings, fmt.Sprintf(
+			"security.podSecurityContext.omitFSGroup is true and storage.fixOwnership is false - the data volume root must already be owned by %d:%d (the gateway UID and pod GID), otherwise the gateway cannot write to it",
+			uid, gid))
+	}
+	return warnings
+}
+
 func validateProviderKeys(instance *openclawv1alpha1.OpenClawInstance) admission.Warnings {
 	// If envFrom has entries, assume secrets contain provider keys (we can't introspect)
 	if len(instance.Spec.EnvFrom) > 0 {

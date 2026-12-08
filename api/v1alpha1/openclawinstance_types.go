@@ -631,6 +631,27 @@ type PodSecurityContextSpec struct {
 	// +optional
 	FSGroupChangePolicy *corev1.PodFSGroupChangePolicy `json:"fsGroupChangePolicy,omitempty"`
 
+	// OmitFSGroup leaves fsGroup and fsGroupChangePolicy unset on the instance
+	// pod and on the backup Job pods that read its data volume, so the kubelet
+	// never changes ownership or permissions of the files on that volume.
+	//
+	// With fsGroup set, the kubelet walks every file of a volume that supports
+	// ownership management on each mount, adding the group and group
+	// read/write to files and directories OpenClaw keeps owner-only.
+	// OnRootMismatch skips the walk only while the volume root keeps a
+	// group-writable setgid mode. Some OpenClaw releases reset their state
+	// directory, the volume root, to 0700 on every start, so every start walks
+	// the volume again.
+	//
+	// Requires the data volume root to be owned by the gateway UID, either by
+	// the init-data-owner init container (spec.storage.fixOwnership, on by
+	// default) or out of band. Every container that reads or writes the data
+	// volume must then run as that UID. FSGroup and FSGroupChangePolicy are
+	// ignored when this is true. Restore Jobs keep fsGroup, because they can
+	// write to a volume whose root is still owned by root.
+	// +optional
+	OmitFSGroup *bool `json:"omitFSGroup,omitempty"`
+
 	// RunAsNonRoot indicates that the container must run as a non-root user
 	// +kubebuilder:default=true
 	// +optional

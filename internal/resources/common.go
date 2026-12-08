@@ -392,6 +392,31 @@ func IsDataOwnershipFixEnabled(instance *openclawv1alpha1.OpenClawInstance) bool
 	return instance.Spec.Storage.FixOwnership == nil || *instance.Spec.Storage.FixOwnership
 }
 
+// IsFSGroupOmitted returns whether fsGroup is left unset on the instance pod
+// and on the backup Job pods; see PodSecurityContextSpec.OmitFSGroup.
+func IsFSGroupOmitted(instance *openclawv1alpha1.OpenClawInstance) bool {
+	psc := instance.Spec.Security.PodSecurityContext
+	return psc != nil && psc.OmitFSGroup != nil && *psc.OmitFSGroup
+}
+
+// DataOwnerIDs returns the UID and GID that own the data volume: the gateway's
+// effective UID (container runAsUser override, otherwise pod runAsUser) and the
+// pod runAsGroup. init-data-owner hands the volume root to them.
+func DataOwnerIDs(instance *openclawv1alpha1.OpenClawInstance) (uid, gid int64) {
+	psc := buildPodSecurityContext(instance)
+	uid, gid = 1000, 1000
+	if psc.RunAsUser != nil {
+		uid = *psc.RunAsUser
+	}
+	if psc.RunAsGroup != nil {
+		gid = *psc.RunAsGroup
+	}
+	if sc := buildContainerSecurityContext(instance); sc.RunAsUser != nil {
+		uid = *sc.RunAsUser
+	}
+	return uid, gid
+}
+
 // ChromiumPVCName returns the name of the Chromium browser profile PVC
 func ChromiumPVCName(instance *openclawv1alpha1.OpenClawInstance) string {
 	return instance.Name + "-chromium-data"

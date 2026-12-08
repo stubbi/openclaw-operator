@@ -157,7 +157,7 @@ Every managed pod runs with a hardened security context:
 - **No privilege escalation**: `allowPrivilegeEscalation: false`.
 - **Seccomp profile**: `RuntimeDefault` seccomp profile on both pod and container levels.
 - **Read-only root filesystem**: `false` by default because OpenClaw writes to `~/.openclaw/`, but configurable.
-- **FSGroup**: Set to `1000` for consistent volume ownership.
+- **FSGroup**: Set to `1000` for consistent volume ownership by default. `security.podSecurityContext.omitFSGroup: true` leaves it unset so the kubelet does not walk the data volume on every mount; `init-data-owner` then provides the ownership of the volume root.
 
 The Chromium sidecar (if enabled) runs as UID `1001` with `readOnlyRootFilesystem: true`, using emptyDir volumes for `/tmp` and a memory-backed emptyDir for `/dev/shm`.
 

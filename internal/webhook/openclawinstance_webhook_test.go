@@ -2314,3 +2314,77 @@ func TestValidateCreate_RejectsInvalidNetBirdResources(t *testing.T) {
 		t.Error("an invalid netbird resource quantity should be rejected")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// omitFSGroup
+// ---------------------------------------------------------------------------
+
+func TestValidateCreate_OmitFSGroupWithDefaultsHasNoWarning(t *testing.T) {
+	v := &OpenClawInstanceValidator{}
+	instance := newTestInstance()
+	// FSGroup is what the CRD default fills in when podSecurityContext is set.
+	instance.Spec.Security.PodSecurityContext = &openclawv1alpha1.PodSecurityContextSpec{
+		OmitFSGroup: ptr(true), FSGroup: ptr(int64(1000)),
+	}
+
+	warnings, err := v.ValidateCreate(context.Background(), instance)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if containsWarning(warnings, "omitFSGroup") {
+		t.Fatalf("expected no omitFSGroup warning, got: %v", warnings)
+	}
+}
+
+func TestValidateCreate_WarnsOmitFSGroupWithoutOwnershipFix(t *testing.T) {
+	v := &OpenClawInstanceValidator{}
+	instance := newTestInstance()
+	instance.Spec.Security.PodSecurityContext = &openclawv1alpha1.PodSecurityContextSpec{
+		OmitFSGroup: ptr(true), RunAsUser: ptr(int64(1500)), RunAsGroup: ptr(int64(3000)),
+	}
+	instance.Spec.Storage.FixOwnership = ptr(false)
+
+	warnings, err := v.ValidateCreate(context.Background(), instance)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if !containsWarning(warnings, "fixOwnership is false") || !containsWarning(warnings, "1500:3000") {
+		t.Fatalf("expected a warning naming the data owner 1500:3000, got: %v", warnings)
+	}
+}
+
+func TestValidateCreate_NoOwnershipWarningWithoutPersistence(t *testing.T) {
+	v := &OpenClawInstanceValidator{}
+	instance := newTestInstance()
+	instance.Spec.Security.PodSecurityContext = &openclawv1alpha1.PodSecurityContextSpec{OmitFSGroup: ptr(true)}
+	instance.Spec.Storage.FixOwnership = ptr(false)
+	instance.Spec.Storage.Persistence.Enabled = ptr(false)
+
+	warnings, err := v.ValidateCreate(context.Background(), instance)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if containsWarning(warnings, "fixOwnership is false") {
+		t.Fatalf("an emptyDir data volume needs no ownership warning, got: %v", warnings)
+	}
+}
+
+func TestValidateCreate_WarnsOmitFSGroupIgnoredSettings(t *testing.T) {
+	v := &OpenClawInstanceValidator{}
+	instance := newTestInstance()
+	policy := corev1.FSGroupChangeOnRootMismatch
+	instance.Spec.Security.PodSecurityContext = &openclawv1alpha1.PodSecurityContextSpec{
+		OmitFSGroup: ptr(true), FSGroup: ptr(int64(4000)), FSGroupChangePolicy: &policy,
+	}
+
+	warnings, err := v.ValidateCreate(context.Background(), instance)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if !containsWarning(warnings, "fsGroup 4000 is ignored") {
+		t.Fatalf("expected a warning about the ignored fsGroup, got: %v", warnings)
+	}
+	if !containsWarning(warnings, "fsGroupChangePolicy is ignored") {
+		t.Fatalf("expected a warning about the ignored fsGroupChangePolicy, got: %v", warnings)
+	}
+}

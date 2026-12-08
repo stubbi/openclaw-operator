@@ -197,6 +197,13 @@ func buildPodSecurityContext(instance *openclawv1alpha1.OpenClawInstance) *corev
 		psc.FSGroup = Ptr(int64(1000))
 	}
 
+	// Without fsGroup the kubelet leaves volume ownership and permissions
+	// alone, so the policy that controls how it changes them has no effect.
+	if IsFSGroupOmitted(instance) {
+		psc.FSGroup = nil
+		psc.FSGroupChangePolicy = nil
+	}
+
 	return psc
 }
 
@@ -1663,18 +1670,7 @@ const DataOwnerInitContainerName = "init-data-owner"
 // exits without changes when ownership is already correct. It can
 // be disabled with spec.storage.fixOwnership=false.
 func buildDataOwnerInitContainer(instance *openclawv1alpha1.OpenClawInstance) corev1.Container {
-	psc := buildPodSecurityContext(instance)
-	uid := int64(1000)
-	gid := int64(1000)
-	if psc.RunAsUser != nil {
-		uid = *psc.RunAsUser
-	}
-	if psc.RunAsGroup != nil {
-		gid = *psc.RunAsGroup
-	}
-	if sc := buildContainerSecurityContext(instance); sc.RunAsUser != nil {
-		uid = *sc.RunAsUser
-	}
+	uid, gid := DataOwnerIDs(instance)
 
 	script := fmt.Sprintf(`set -e
 want="%d:%d"

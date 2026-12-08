@@ -1735,6 +1735,11 @@ func (in *PodSecurityContextSpec) DeepCopyInto(out *PodSecurityContextSpec) {
 		*out = new(v1.PodFSGroupChangePolicy)
 		**out = **in
 	}
+	if in.OmitFSGroup != nil {
+		in, out := &in.OmitFSGroup, &out.OmitFSGroup
+		*out = new(bool)
+		**out = **in
+	}
 	if in.RunAsNonRoot != nil {
 		in, out := &in.RunAsNonRoot, &out.RunAsNonRoot
 		*out = new(bool)

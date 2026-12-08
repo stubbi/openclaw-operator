@@ -1045,6 +1045,30 @@ spec:
     fixOwnership: false
 ```
 
+#### Skipping the recursive `fsGroup` walk
+
+With `fsGroup` set (the default is `1000`), the kubelet walks every file of a volume that supports ownership management (most block and CSI volumes) on each mount: it sets the group, adds group read/write, and sets the setgid bit on directories. On a large data volume this delays every pod start, and it re-adds group access to files and directories that OpenClaw keeps owner-only. `fsGroupChangePolicy: OnRootMismatch` skips the walk only while the volume root keeps a group-writable setgid mode. Some OpenClaw releases reset their state directory, which is the volume root, to `0700` on every start, so with them every start walks the volume again.
+
+`init-data-owner` already hands the volume root to the gateway UID, and OpenClaw creates everything below it as that UID, so the data volume does not need `fsGroup`. To leave it unset:
+
+```yaml
+spec:
+  security:
+    podSecurityContext:
+      omitFSGroup: true
+```
+
+The operator then leaves `fsGroup` and `fsGroupChangePolicy` unset on the instance pod. The pre-delete, pre-update and periodic backup Jobs run as the gateway UID and pod GID without `fsGroup`. Restore Jobs keep `fsGroup`, because a restore can write to a new volume whose root is still owned by root, so a restore walks the volume once.
+
+Storage assumptions:
+
+- The volume root must be owned by the gateway UID, by `init-data-owner` (the default) or by you when `storage.fixOwnership` is `false` (for example in a namespace that enforces the `restricted` Pod Security Standard). The admission webhook warns about that combination.
+- Every container that reads or writes the data volume must run as the gateway UID. User-defined init containers and sidecars that relied on the shared `fsGroup` for access need a matching `runAsUser`.
+- Volumes the kubelet never re-owns (`hostPath`, and CSI drivers whose `CSIDriver` sets `fsGroupPolicy: None`) behave the same with or without the option.
+- A `ReadWriteMany` volume shared by pods with different UIDs still needs a common group; keep the default there.
+
+To migrate an existing instance, set the field: the pod template changes, so the StatefulSet replaces the pod once, and later starts no longer walk the volume. Files that earlier walks made group-writable keep those modes (the group is the pod's own GID). OpenClaw re-tightens its state directory and the operator re-tightens `credentials/` on every start. To go back, remove the field; the next start walks the volume again.
+
 ### Cluster-wide defaults (air-gapped / restricted networks)
 
 For deployments where every instance needs the same registry mirror or the same package-mirror env vars (China regions, air-gapped clusters, private registries), set defaults once on a singleton `OpenClawClusterDefaults` resource and the operator will merge them into every `OpenClawInstance` at reconcile time:
