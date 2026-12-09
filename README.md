@@ -1448,6 +1448,8 @@ The operator follows a **secure-by-default** philosophy. Every instance ships wi
 
 When `metrics.enabled: true` (the default), the operator automatically configures a full metrics pipeline: it injects `diagnostics.otel` config into OpenClaw to push OTLP metrics to a lightweight OTel Collector sidecar (`otel/opentelemetry-collector`), which exposes a Prometheus scrape endpoint on the configured port (default 9090). No manual OpenClaw configuration is needed.
 
+On Kubernetes 1.29 and later the collector runs as a native sidecar, so it keeps running until the gateway has exited and its final metrics flush on shutdown still arrives. On Kubernetes 1.28 it runs as a regular container, because native sidecars need the `SidecarContainers` feature gate there; metrics still work, but the last flush before shutdown can be lost. When the operator starts it checks the API server version and the kubelet version of every node, and uses native sidecars only if all of them are 1.29 or later, so a control plane upgraded ahead of its workers keeps the regular-container layout. If it cannot list nodes it also keeps that layout. Restart the operator after the whole cluster is on 1.29 to pick up native sidecars (instances with metrics enabled then roll once). To skip detection, set `--native-sidecars=true` or `false` (Helm value `nativeSidecars`); with `true`, make sure no node with an older kubelet joins the cluster.
+
 If you already set `diagnostics.otel` in your instance config, the operator fills in only the fields you left out, so the rendered config always states the collector endpoint explicitly. Two settings stay authoritative and are never rewritten:
 
 | Your `diagnostics.otel` | Result |
