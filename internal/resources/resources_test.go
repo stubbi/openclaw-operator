@@ -1064,22 +1064,6 @@ func TestBuildStatefulSet_PostStart_MergeMode(t *testing.T) {
 	}
 }
 
-func TestBuildStatefulSet_PostStart_JSON5Mode_NoHook(t *testing.T) {
-	instance := newTestInstance("poststart-json5")
-	instance.Spec.Config.Raw = &openclawv1alpha1.RawConfig{
-		RawExtension: runtime.RawExtension{Raw: []byte(`{}`)},
-	}
-	instance.Spec.Config.Format = ConfigFormatJSON5
-
-	sts := BuildStatefulSet(instance, "", nil, nil, nil)
-	main := sts.Spec.Template.Spec.Containers[0]
-
-	// JSON5 mode can't use postStart (needs npx, too slow)
-	if main.Lifecycle != nil && main.Lifecycle.PostStart != nil {
-		t.Error("JSON5 mode should not have a postStart hook (npx too slow)")
-	}
-}
-
 func TestBuildStatefulSet_PostStart_ConfigMapRef(t *testing.T) {
 	instance := newTestInstance("poststart-ref")
 	instance.Spec.Config.ConfigMapRef = &openclawv1alpha1.ConfigMapKeySelector{
@@ -2636,20 +2620,6 @@ func TestBuildConfigMapFromBytes_EmptyBytes(t *testing.T) {
 	}
 	if gw["bind"] != "loopback" {
 		t.Errorf("gateway.bind = %v, want %q", gw["bind"], "loopback")
-	}
-}
-
-func TestBuildConfigMapFromBytes_JSON5Passthrough(t *testing.T) {
-	instance := newTestInstance("from-bytes-json5")
-	// JSON5 content can't be parsed as JSON, so enrichment returns it unchanged
-	json5Content := []byte(`{mcpServers: {test: {url: "http://localhost"}}}`)
-
-	cm := BuildConfigMapFromBytes(instance, json5Content, "tok", nil)
-
-	// JSON5 content should pass through unchanged (enrichment can't parse it)
-	content := cm.Data["openclaw.json"]
-	if content != string(json5Content) {
-		t.Errorf("JSON5 content should pass through unchanged, got %q", content)
 	}
 }
 
@@ -8237,76 +8207,45 @@ func TestConfigHash_ChangesWithInitContainers(t *testing.T) {
 // Feature: JSON5 config support
 // ---------------------------------------------------------------------------
 
-func TestBuildInitScript_JSON5_Overwrite(t *testing.T) {
+func TestBuildStatefulSet_JSON5UsesManagedJSON(t *testing.T) {
 	instance := newTestInstance("json5-overwrite")
-	instance.Spec.Config.ConfigMapRef = &openclawv1alpha1.ConfigMapKeySelector{
-		Name: "my-config",
-		Key:  "config.json5",
-	}
 	instance.Spec.Config.Format = ConfigFormatJSON5
-
-	script := BuildInitScript(instance, nil, nil, nil)
-	if !strings.Contains(script, "npx -y json5") {
-		t.Errorf("JSON5 overwrite should use npx json5, got: %q", script)
-	}
-	if !strings.Contains(script, "/tmp/converted.json") {
-		t.Errorf("JSON5 overwrite should write to /tmp/converted.json, got: %q", script)
-	}
-}
-
-func TestBuildStatefulSet_JSON5_UsesOpenClawImage(t *testing.T) {
-	instance := newTestInstance("json5-image")
 	instance.Spec.Config.ConfigMapRef = &openclawv1alpha1.ConfigMapKeySelector{
-		Name: "my-config",
-		Key:  "config.json5",
+		Name: "external-config",
+		Key:  "custom.json5",
 	}
-	instance.Spec.Config.Format = ConfigFormatJSON5
-
-	sts := BuildStatefulSet(instance, "", nil, nil, nil)
-	initContainers := sts.Spec.Template.Spec.InitContainers
-	if len(initContainers) == 0 {
-		t.Fatal("expected init container for JSON5 mode")
-	}
-
-	initC := initContainers[1]
-	expectedImage := GetImage(instance)
-	if initC.Image != expectedImage {
-		t.Errorf("JSON5 init container image = %q, want %q", initC.Image, expectedImage)
-	}
-}
-
-func TestBuildStatefulSet_JSON5_InitTmpVolume(t *testing.T) {
-	instance := newTestInstance("json5-vol")
-	instance.Spec.Config.ConfigMapRef = &openclawv1alpha1.ConfigMapKeySelector{
-		Name: "my-config",
-	}
-	instance.Spec.Config.Format = ConfigFormatJSON5
-
 	sts := BuildStatefulSet(instance, "", nil, nil, nil)
 
-	// Should have init-tmp volume
-	initTmpVol := findVolume(sts.Spec.Template.Spec.Volumes, "init-tmp")
-	if initTmpVol == nil {
-		t.Fatal("init-tmp volume not found in JSON5 mode")
+	var initConfig *corev1.Container
+	for i := range sts.Spec.Template.Spec.InitContainers {
+		container := &sts.Spec.Template.Spec.InitContainers[i]
+		if container.Name == "init-config" {
+			initConfig = container
+			break
+		}
+	}
+	if initConfig == nil {
+		t.Fatal("expected init-config container")
+	}
+	script := strings.Join(initConfig.Command, " ")
+	if !strings.Contains(script, "cp /config/'openclaw.json' /data/openclaw.json") || strings.Contains(script, "npx -y json5") {
+		t.Errorf("init-config must copy the managed JSON, got %q", script)
+	}
+	if initConfig.SecurityContext.ReadOnlyRootFilesystem == nil || !*initConfig.SecurityContext.ReadOnlyRootFilesystem {
+		t.Error("init-config must use a read-only root filesystem")
+	}
+	if findVolume(sts.Spec.Template.Spec.Volumes, "init-tmp") != nil {
+		t.Error("JSON5 overwrite should not require an init-tmp volume")
 	}
 
-	// Should have init-tmp mount on init container
-	initC := sts.Spec.Template.Spec.InitContainers[1]
-	assertVolumeMount(t, initC.VolumeMounts, "init-tmp", "/tmp")
-}
-
-func TestBuildStatefulSet_JSON5_WritableRootFS(t *testing.T) {
-	instance := newTestInstance("json5-writable")
-	instance.Spec.Config.ConfigMapRef = &openclawv1alpha1.ConfigMapKeySelector{
-		Name: "my-config",
+	main := sts.Spec.Template.Spec.Containers[0]
+	if main.Lifecycle == nil || main.Lifecycle.PostStart == nil {
+		t.Fatal("expected postStart hook to restore JSON after a container restart")
 	}
-	instance.Spec.Config.Format = ConfigFormatJSON5
-
-	sts := BuildStatefulSet(instance, "", nil, nil, nil)
-	initC := sts.Spec.Template.Spec.InitContainers[1]
-
-	if initC.SecurityContext.ReadOnlyRootFilesystem == nil || *initC.SecurityContext.ReadOnlyRootFilesystem {
-		t.Error("JSON5 init container should have writable root filesystem for npx")
+	command := main.Lifecycle.PostStart.Exec.Command[2]
+	want := "cp /operator-config/openclaw.json /home/openclaw/.openclaw/openclaw.json"
+	if command != want {
+		t.Errorf("postStart command = %q, want %q", command, want)
 	}
 }
 

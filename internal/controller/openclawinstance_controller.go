@@ -753,7 +753,11 @@ func (r *OpenClawInstanceReconciler) isGatewayAuthTrustedProxy(ctx context.Conte
 		if !ok {
 			return false
 		}
-		return resources.IsGatewayAuthTrustedProxy([]byte(data))
+		configBytes, err := normalizeExternalConfig([]byte(data), instance.Spec.Config.Format)
+		if err != nil {
+			return false
+		}
+		return resources.IsGatewayAuthTrustedProxy(configBytes)
 	}
 	if instance.Spec.Config.Raw != nil {
 		return resources.IsGatewayAuthTrustedProxy(instance.Spec.Config.Raw.Raw)
@@ -894,7 +898,18 @@ func (r *OpenClawInstanceReconciler) reconcileConfigMap(ctx context.Context, ins
 			return fmt.Errorf("key %q not found in ConfigMap %q", key, ref.Name)
 		}
 
-		desired = resources.BuildConfigMapFromBytes(instance, []byte(data), gatewayToken, skillPacks)
+		configBytes, err := normalizeExternalConfig([]byte(data), instance.Spec.Config.Format)
+		if err != nil {
+			configErr := fmt.Errorf("invalid JSON5 in key %q of ConfigMap %q: %w", key, ref.Name, err)
+			meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
+				Type:    openclawv1alpha1.ConditionTypeConfigValid,
+				Status:  metav1.ConditionFalse,
+				Reason:  "InvalidJSON5",
+				Message: configErr.Error(),
+			})
+			return configErr
+		}
+		desired = resources.BuildConfigMapFromBytes(instance, configBytes, gatewayToken, skillPacks)
 	} else {
 		desired = resources.BuildConfigMap(instance, gatewayToken, skillPacks)
 	}

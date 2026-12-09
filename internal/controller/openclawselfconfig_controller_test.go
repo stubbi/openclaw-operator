@@ -25,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	openclawv1alpha1 "github.com/paperclipinc/openclaw-operator/api/v1alpha1"
 )
@@ -89,6 +90,19 @@ var _ = Describe("OpenClawSelfConfig Controller", func() {
 				err := k8sClient.Get(ctx, types.NamespacedName{Name: "add-skill-req", Namespace: ns.Name}, fetched)
 				if err != nil {
 					return ""
+				}
+				if fetched.Status.Phase == openclawv1alpha1.SelfConfigPhaseFailed {
+					failure := StopTrying("self-config request reached terminal Failed phase").
+						Attach("status.message", fetched.Status.Message)
+					var events corev1.EventList
+					if listErr := k8sClient.List(ctx, &events, client.InNamespace(ns.Name)); listErr != nil {
+						failure.Attach("event list error", listErr).Now()
+					}
+					eventMessages := make([]string, 0, len(events.Items))
+					for _, event := range events.Items {
+						eventMessages = append(eventMessages, event.InvolvedObject.Name+": "+event.Reason+": "+event.Message)
+					}
+					failure.Attach("namespace events", eventMessages).Now()
 				}
 				return fetched.Status.Phase
 			}, timeout, interval).Should(Equal(openclawv1alpha1.SelfConfigPhaseApplied))
