@@ -797,6 +797,7 @@ func (r *OpenClawInstanceReconciler) drivePreUpdateBackup(ctx context.Context, i
 		labels := backupLabels(instance, "pre-update-backup")
 
 		job := buildRcloneJob(jobName, instance.Namespace, pvcName, b2Path, labels, creds, true, instance.Spec.Availability.NodeSelector, instance.Spec.Availability.Tolerations, instance.Spec.Backup.ServiceAccountName, mirrorSecretName(instance), &instance.Spec.Backup)
+		job.Spec.Template.Spec.SecurityContext = backupJobPodSecurityContext(instance)
 		// Bound retries and stuck transfers even while the operator is down.
 		deadline := max(int64(1), int64(remaining.Seconds()))
 		job.Spec.ActiveDeadlineSeconds = &deadline
