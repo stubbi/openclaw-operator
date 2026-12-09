@@ -654,6 +654,12 @@ func validateOmitFSGroup(instance *openclawv1alpha1.OpenClawInstance) admission.
 			"security.podSecurityContext.omitFSGroup is true and storage.fixOwnership is false - the data volume root must already be owned by %d:%d (the gateway UID and pod GID), otherwise the gateway cannot write to it",
 			uid, gid))
 	}
+	if instance.Spec.Chromium.Enabled && instance.Spec.Chromium.Persistence.Enabled && !resources.IsDataOwnershipFixEnabled(instance) {
+		_, gid := resources.DataOwnerIDs(instance)
+		warnings = append(warnings, fmt.Sprintf(
+			"security.podSecurityContext.omitFSGroup is true and storage.fixOwnership is false - the Chromium profile volume root must already be owned by %d:%d (the Chromium UID and pod GID), otherwise Chromium cannot write its profile",
+			resources.ChromiumUID, gid))
+	}
 	return warnings
 }
 
@@ -735,6 +741,7 @@ func validateForcePaths(instance *openclawv1alpha1.OpenClawInstance) error {
 // reservedInitContainerNames are names used by operator-managed init containers.
 var reservedInitContainerNames = map[string]bool{
 	"init-data-owner":          true,
+	"init-chromium-data-owner": true,
 	"init-config":              true,
 	"init-pnpm":                true,
 	"init-python":              true,

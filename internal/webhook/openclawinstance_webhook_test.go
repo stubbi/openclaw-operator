@@ -2369,6 +2369,52 @@ func TestValidateCreate_NoOwnershipWarningWithoutPersistence(t *testing.T) {
 	}
 }
 
+func TestValidateCreate_WarnsOmitFSGroupChromiumProfileWithoutOwnershipFix(t *testing.T) {
+	v := &OpenClawInstanceValidator{}
+	instance := newTestInstance()
+	instance.Spec.Security.PodSecurityContext = &openclawv1alpha1.PodSecurityContextSpec{
+		OmitFSGroup: ptr(true), RunAsGroup: ptr(int64(3000)),
+	}
+	instance.Spec.Chromium.Enabled = true
+	instance.Spec.Chromium.Persistence.Enabled = true
+	instance.Spec.Storage.FixOwnership = ptr(false)
+
+	warnings, err := v.ValidateCreate(context.Background(), instance)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if !containsWarning(warnings, "Chromium profile volume root must already be owned by 65534:3000") {
+		t.Fatalf("expected a warning naming the Chromium owner 65534:3000, got: %v", warnings)
+	}
+}
+
+func TestValidateCreate_NoChromiumProfileWarningWithOwnershipFix(t *testing.T) {
+	v := &OpenClawInstanceValidator{}
+	instance := newTestInstance()
+	instance.Spec.Security.PodSecurityContext = &openclawv1alpha1.PodSecurityContextSpec{OmitFSGroup: ptr(true)}
+	instance.Spec.Chromium.Enabled = true
+	instance.Spec.Chromium.Persistence.Enabled = true
+
+	warnings, err := v.ValidateCreate(context.Background(), instance)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if containsWarning(warnings, "Chromium profile volume") {
+		t.Fatalf("init-chromium-data-owner covers this case, expected no warning, got: %v", warnings)
+	}
+}
+
+func TestValidateCreate_RejectsReservedChromiumOwnerInitName(t *testing.T) {
+	v := &OpenClawInstanceValidator{}
+	instance := newTestInstance()
+	instance.Spec.InitContainers = []corev1.Container{{Name: "init-chromium-data-owner", Image: "busybox"}}
+
+	if _, err := v.ValidateCreate(context.Background(), instance); err == nil ||
+		!strings.Contains(err.Error(), "reserved for operator-managed init containers") {
+		t.Fatalf("expected the reserved-name error, got: %v", err)
+	}
+}
+
 func TestValidateCreate_WarnsOmitFSGroupIgnoredSettings(t *testing.T) {
 	v := &OpenClawInstanceValidator{}
 	instance := newTestInstance()

@@ -1064,6 +1064,7 @@ Storage assumptions:
 
 - The volume root must be owned by the gateway UID, by `init-data-owner` (the default) or by you when `storage.fixOwnership` is `false` (for example in a namespace that enforces the `restricted` Pod Security Standard). The admission webhook warns about that combination.
 - Every container that reads or writes the data volume must run as the gateway UID. User-defined init containers and sidecars that relied on the shared `fsGroup` for access need a matching `runAsUser`.
+- `fsGroup` is a pod-wide setting, so the other volumes of the pod lose it as well. A persistent Chromium profile (`chromium.persistence.enabled`) is written by the Chromium UID `65534`, not the gateway UID: the `init-chromium-data-owner` init container hands the root of that volume to `65534` and the pod GID before Chromium starts, without walking its contents. It follows `storage.fixOwnership`; with `false`, the volume root must already be owned that way, and the admission webhook warns. Volumes you add through `extraVolumes` or `sidecarVolumes` must already be writable by the containers that use them.
 - Volumes the kubelet never re-owns (`hostPath`, and CSI drivers whose `CSIDriver` sets `fsGroupPolicy: None`) behave the same with or without the option.
 - A `ReadWriteMany` volume shared by pods with different UIDs still needs a common group; keep the default there.
 

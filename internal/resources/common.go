@@ -68,6 +68,10 @@ const (
 	// health probes) connect here.
 	ChromiumPort = 9222
 
+	// ChromiumUID is the UID the Chromium sidecar runs as ("nobody"; the
+	// headless-shell image has no other users). Its GID is the pod runAsGroup.
+	ChromiumUID int64 = 65534
+
 	// DefaultChromiumImage is the default image for the Chromium sidecar.
 	// chromedp/headless-shell is a minimal (~133 MB) image purpose-built
 	// for CDP automation with daily automated builds tracking Chrome stable.
@@ -397,6 +401,17 @@ func IsDataOwnershipFixEnabled(instance *openclawv1alpha1.OpenClawInstance) bool
 func IsFSGroupOmitted(instance *openclawv1alpha1.OpenClawInstance) bool {
 	psc := instance.Spec.Security.PodSecurityContext
 	return psc != nil && psc.OmitFSGroup != nil && *psc.OmitFSGroup
+}
+
+// NeedsChromiumDataOwnerInit returns whether the init-chromium-data-owner
+// init container runs: the Chromium profile is on a PVC, fsGroup is omitted
+// (so the kubelet does not make that volume group-writable), and ownership
+// fixes are enabled (spec.storage.fixOwnership).
+func NeedsChromiumDataOwnerInit(instance *openclawv1alpha1.OpenClawInstance) bool {
+	return IsFSGroupOmitted(instance) &&
+		instance.Spec.Chromium.Enabled &&
+		instance.Spec.Chromium.Persistence.Enabled &&
+		IsDataOwnershipFixEnabled(instance)
 }
 
 // DataOwnerIDs returns the UID and GID that own the data volume: the gateway's

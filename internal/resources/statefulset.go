@@ -710,6 +710,11 @@ func buildInitContainers(instance *openclawv1alpha1.OpenClawInstance, externalWo
 	// issues where browserless kills Chrome when the WebSocket client
 	// disconnects between tool calls (see #360).
 	if instance.Spec.Chromium.Enabled {
+		// Without fsGroup nothing else makes a fresh profile PVC writable
+		// for the Chromium UID, so hand its root over first.
+		if NeedsChromiumDataOwnerInit(instance) {
+			initContainers = append(initContainers, buildChromiumDataOwnerInitContainer(instance))
+		}
 		chromium := buildChromiumContainer(instance)
 		chromium.RestartPolicy = Ptr(corev1.ContainerRestartPolicyAlways)
 		initContainers = append(initContainers, chromium)
@@ -1671,21 +1676,33 @@ const DataOwnerInitContainerName = "init-data-owner"
 // be disabled with spec.storage.fixOwnership=false.
 func buildDataOwnerInitContainer(instance *openclawv1alpha1.OpenClawInstance) corev1.Container {
 	uid, gid := DataOwnerIDs(instance)
+	return buildVolumeRootOwnerInitContainer(instance, DataOwnerInitContainerName, "data", "/data", "data volume root", uid, gid)
+}
 
-	script := fmt.Sprintf(`set -e
+// volumeRootOwnerScript returns the shell script of an ownership init
+// container: chown the directory dir (a volume root, not its contents)
+// to uid:gid unless it is already owned that way. label names the directory
+// in the log lines.
+func volumeRootOwnerScript(dir, label string, uid, gid int64) string {
+	return fmt.Sprintf(`set -e
 want="%d:%d"
-have="$(stat -c '%%u:%%g' /data)"
+have="$(stat -c '%%u:%%g' %s)"
 if [ "$have" = "$want" ]; then
-  echo "data volume root already owned by $want"
+  echo "%s already owned by $want"
   exit 0
 fi
-chown "$want" /data
-echo "data volume root ownership changed: $have -> $want"`, uid, gid)
+chown "$want" %s
+echo "%s ownership changed: $have -> $want"`, uid, gid, dir, label, dir, label)
+}
 
+// buildVolumeRootOwnerInitContainer creates an init container that runs
+// volumeRootOwnerScript as root with only CAP_CHOWN, with the named volume
+// mounted at mountPath.
+func buildVolumeRootOwnerInitContainer(instance *openclawv1alpha1.OpenClawInstance, name, volume, mountPath, label string, uid, gid int64) corev1.Container {
 	return corev1.Container{
-		Name:                     DataOwnerInitContainerName,
+		Name:                     name,
 		Image:                    ApplyRegistryOverride("docker.io/library/busybox:1.37", instance.Spec.Registry),
-		Command:                  []string{"sh", "-c", script},
+		Command:                  []string{"sh", "-c", volumeRootOwnerScript(mountPath, label, uid, gid)},
 		ImagePullPolicy:          corev1.PullIfNotPresent,
 		TerminationMessagePath:   corev1.TerminationMessagePathDefault,
 		TerminationMessagePolicy: corev1.TerminationMessageReadFile,
@@ -1705,9 +1722,31 @@ echo "data volume root ownership changed: $have -> $want"`, uid, gid)
 			},
 		},
 		VolumeMounts: []corev1.VolumeMount{
-			{Name: "data", MountPath: "/data"},
+			{Name: volume, MountPath: mountPath},
 		},
 	}
+}
+
+// ChromiumDataOwnerInitContainerName is the name of the init container that
+// hands the root of the persistent Chromium profile volume to the Chromium UID
+// when fsGroup is omitted.
+const ChromiumDataOwnerInitContainerName = "init-chromium-data-owner"
+
+// buildChromiumDataOwnerInitContainer creates an init container that chowns
+// the root of the persistent Chromium profile volume to ChromiumUID and the pod
+// GID when it is owned by someone else.
+//
+// With fsGroup set, the kubelet makes that volume group-writable for the pod
+// GID, which the Chromium process has. With omitFSGroup it leaves the volume
+// alone, so a fresh PVC whose root is root:root 0755 cannot be written by
+// Chromium. Like init-data-owner, this runs as root with only CAP_CHOWN,
+// changes only the volume root (never its contents, so there is no recursive
+// walk), and exits without changes when ownership is already correct. It
+// runs before the Chromium sidecar and only when NeedsChromiumDataOwnerInit.
+func buildChromiumDataOwnerInitContainer(instance *openclawv1alpha1.OpenClawInstance) corev1.Container {
+	_, gid := DataOwnerIDs(instance)
+	return buildVolumeRootOwnerInitContainer(instance, ChromiumDataOwnerInitContainerName,
+		"chromium-data", "/chromium-data", "chromium profile volume root", ChromiumUID, gid)
 }
 
 // uvInitScript is the init-uv shell script. See buildUvInitContainer.
@@ -2295,7 +2334,7 @@ func buildChromiumContainer(instance *openclawv1alpha1.OpenClawInstance) corev1.
 			AllowPrivilegeEscalation: Ptr(false),
 			ReadOnlyRootFilesystem:   Ptr(false), // Chromium needs writable dirs for profiles, cache, crash dumps
 			RunAsNonRoot:             Ptr(true),
-			RunAsUser:                Ptr(int64(65534)), // nobody - headless-shell has no pre-created users
+			RunAsUser:                Ptr(ChromiumUID), // nobody - headless-shell has no pre-created users
 			Capabilities: &corev1.Capabilities{
 				Drop: []corev1.Capability{"ALL"},
 			},
