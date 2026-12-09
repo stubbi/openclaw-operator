@@ -155,11 +155,11 @@ spec:
 
 The operator creates a Kubernetes CronJob (`<instance>-backup-periodic`) that:
 
-- Mounts the PVC with **fsGroup** matching the StatefulSet (hot backup - no downtime or StatefulSet scale-down)
+- Mounts the PVC with **fsGroup** matching the StatefulSet (hot backup - no downtime or StatefulSet scale-down), and follows the instance's `fsGroupChangePolicy`. With `spec.security.podSecurityContext.omitFSGroup: true` it runs as the gateway UID and pod GID without `fsGroup` instead, so a backup run does not walk the live volume
 - Uses **pod affinity** to co-locate on the same node as the StatefulSet pod (required for RWO PVCs)
 - Stores each run under a unique timestamped path: `backups/<tenantId>/<instanceName>/periodic/<YYYYMMDDTHHMMSSz>`
 - Uses `ConcurrencyPolicy: Forbid` to prevent overlapping backup runs
-- Runs with the same rclone image and security context (UID/GID 1000) as on-delete backups
+- Runs with the same rclone image and security context as on-delete backups (UID/GID 1000 by default)
 
 **Requirements:** persistence must be enabled and the `s3-backup-credentials` Secret must exist. If either is missing, the CronJob is not created and a `ScheduledBackupReady=False` condition is set.
 
