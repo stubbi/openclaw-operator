@@ -232,6 +232,11 @@ const (
 
 	// OTelCollectorConfigKey is the ConfigMap data key for the OTel Collector config
 	OTelCollectorConfigKey = "otel-collector.yaml"
+
+	// DiagnosticsOTelPluginID is the OpenClaw plugin that exports diagnostics
+	// over OTLP. OpenClaw bundles it disabled, and diagnostics.otel has no
+	// effect until plugins.entries enables it.
+	DiagnosticsOTelPluginID = "diagnostics-otel"
 )
 
 // ChromiumEntrypointCommand is a bash wrapper that replicates the upstream

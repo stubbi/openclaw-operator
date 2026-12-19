@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -52,6 +53,19 @@ func npRuleNamespace(rule networkingv1.NetworkPolicyIngressRule) string {
 		return ""
 	}
 	return rule.From[0].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"]
+}
+
+// prometheusSampleCount counts the sample lines of a Prometheus text
+// exposition, skipping comments (# HELP, # TYPE) and blank lines.
+func prometheusSampleCount(exposition string) int {
+	samples := 0
+	for _, line := range strings.Split(exposition, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			samples++
+		}
+	}
+	return samples
 }
 
 var _ = Describe("Metrics pipeline", func() {
@@ -155,6 +169,45 @@ var _ = Describe("Metrics pipeline", func() {
 			Expect(json.Unmarshal([]byte(cm.Data["openclaw.json"]), &parsed)).To(Succeed())
 			otel := parsed["diagnostics"].(map[string]interface{})["otel"].(map[string]interface{})
 			Expect(otel["endpoint"]).To(Equal("http://my-collector:4318"))
+		})
+	})
+
+	// #663: a rendered diagnostics.otel block and a Ready collector do not show
+	// that metrics arrive. OpenClaw exports nothing until its diagnostics-otel
+	// plugin is loaded, so this spec runs a default instance and waits for the
+	// collector's Prometheus endpoint to serve samples. The gateway is the only
+	// thing that sends to the collector, so a sample there is a metric point the
+	// collector accepted from it.
+	Context("Default metrics delivery", func() {
+		It("Should deliver gateway metric points to the collector sidecar", func() {
+			instance := newInstance("otel-delivery")
+			Expect(k8sClient.Create(ctx, instance)).Should(Succeed())
+			podName := resources.StatefulSetName(instance) + "-0"
+
+			By("waiting for the gateway and the collector to be ready")
+			Eventually(func(g Gomega) {
+				pod := &corev1.Pod{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: podName, Namespace: namespace}, pod)).To(Succeed())
+				ready := false
+				for _, cond := range pod.Status.Conditions {
+					if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+						ready = true
+					}
+				}
+				g.Expect(ready).To(BeTrue(), "pod is not Ready (phase %s)", pod.Status.Phase)
+			}, 5*time.Minute, 3*time.Second).Should(Succeed())
+
+			By("reading the collector's Prometheus endpoint from inside the pod")
+			script := fmt.Sprintf(`fetch("http://127.0.0.1:%d/metrics")
+  .then((r) => r.text())
+  .then((t) => process.stdout.write(t))
+  .catch((e) => { console.error(String(e)); process.exit(1); });`, resources.MetricsPort(instance))
+			Eventually(func(g Gomega) {
+				out, err := kubectlExec(namespace, podName, "node", "-e", script)
+				g.Expect(err).NotTo(HaveOccurred(), "reading the collector endpoint failed: %s", out)
+				g.Expect(prometheusSampleCount(out)).To(BeNumerically(">", 0),
+					"the collector has not accepted a metric point from the gateway")
+			}, 5*time.Minute, 5*time.Second).Should(Succeed())
 		})
 	})
 
