@@ -1459,6 +1459,17 @@ If you already set `diagnostics.otel` in your instance config, the operator fill
 | explicit `endpoint` | your endpoint is preserved |
 | explicit `enabled: false` | left untouched; no endpoint is injected |
 
+OpenClaw only exports once its bundled `diagnostics-otel` plugin is loaded, and that plugin is disabled by default, so the operator also writes `plugins.entries.diagnostics-otel.enabled: true`. It does that only when you have not decided otherwise. The plugin stays off, and your `plugins` block is left as you wrote it, when any of these is set:
+
+| Your `plugins` | Result |
+|----------------|--------|
+| `entries.diagnostics-otel.enabled` set to any value | your value is kept |
+| `enabled: false` | left untouched |
+| `deny` lists `diagnostics-otel` | left untouched |
+| a non-empty `allow` that does not list `diagnostics-otel` | left untouched |
+
+With the plugin off the collector sidecar still runs but receives nothing. Set `spec.observability.metrics.enabled: false` to remove the sidecar as well.
+
 ### Collector image and resources
 
 The collector keeps conservative defaults when `collector` is omitted. Override its image or resources when you need an immutable image reference, a registry mirror, or a larger workload-specific envelope:

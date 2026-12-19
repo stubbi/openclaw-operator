@@ -19,6 +19,7 @@ package resources
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 
 	corev1 "k8s.io/api/core/v1"
@@ -212,6 +213,9 @@ func IsGatewayAuthTrustedProxy(configJSON []byte) bool {
 // OTelHTTPReceiverPort. Two user settings stay authoritative: an explicit
 // endpoint is never rewritten, and an explicit "enabled": false opts the
 // instance out entirely.
+//
+// The diagnostics.otel block only configures the exporter. The plugin that
+// owns it is enabled separately, see enableDiagnosticsOTelPlugin (#663).
 func enrichConfigWithOTelMetrics(configJSON []byte) ([]byte, error) {
 	var config map[string]interface{}
 	if err := json.Unmarshal(configJSON, &config); err != nil {
@@ -254,8 +258,94 @@ func enrichConfigWithOTelMetrics(configJSON []byte) ([]byte, error) {
 
 	diag["otel"] = otel
 	config["diagnostics"] = diag
+	enableDiagnosticsOTelPlugin(config)
 
 	return json.Marshal(config)
+}
+
+// enableDiagnosticsOTelPlugin enables the OpenClaw plugin that exports
+// diagnostics over OTLP. OpenClaw bundles diagnostics-otel but keeps it
+// disabled by default, and diagnostics.otel has no effect until the plugin is
+// loaded: with only that block, the gateway starts without the exporter and
+// the collector sidecar never receives a metric point (#663).
+//
+// The entry is added only when the user has not decided otherwise. Each way
+// OpenClaw lets a user keep the plugin off stays authoritative:
+//   - plugins.enabled: false
+//   - plugins.entries.diagnostics-otel.enabled set to any value
+//   - diagnostics-otel listed in plugins.deny
+//   - a non-empty plugins.allow that does not list diagnostics-otel
+//
+// A plugins value in a shape this merge does not understand is left exactly
+// as the user wrote it.
+func enableDiagnosticsOTelPlugin(config map[string]interface{}) {
+	plugins, ok := optionalObject(config, "plugins")
+	if !ok {
+		return
+	}
+	if enabled, present := plugins["enabled"]; present {
+		if on, isBool := enabled.(bool); !isBool || !on {
+			return
+		}
+	}
+	deny, ok := optionalStringList(plugins, "deny")
+	if !ok || slices.Contains(deny, DiagnosticsOTelPluginID) {
+		return
+	}
+	allow, ok := optionalStringList(plugins, "allow")
+	if !ok || (len(allow) > 0 && !slices.Contains(allow, DiagnosticsOTelPluginID)) {
+		return
+	}
+	entries, ok := optionalObject(plugins, "entries")
+	if !ok {
+		return
+	}
+	entry, ok := optionalObject(entries, DiagnosticsOTelPluginID)
+	if !ok {
+		return
+	}
+	if _, present := entry["enabled"]; present {
+		return
+	}
+
+	entry["enabled"] = true
+	entries[DiagnosticsOTelPluginID] = entry
+	plugins["entries"] = entries
+	config["plugins"] = plugins
+}
+
+// optionalObject returns the JSON object stored under key, or a new empty
+// object when the key is absent. ok is false when the key holds anything
+// else, so the caller can leave a value it does not understand alone.
+func optionalObject(parent map[string]interface{}, key string) (map[string]interface{}, bool) {
+	value, present := parent[key]
+	if !present {
+		return make(map[string]interface{}), true
+	}
+	object, isObject := value.(map[string]interface{})
+	return object, isObject
+}
+
+// optionalStringList returns the JSON array of strings stored under key, or
+// nil when the key is absent. ok is false when the key holds anything else.
+func optionalStringList(parent map[string]interface{}, key string) ([]string, bool) {
+	value, present := parent[key]
+	if !present {
+		return nil, true
+	}
+	items, isList := value.([]interface{})
+	if !isList {
+		return nil, false
+	}
+	list := make([]string, 0, len(items))
+	for _, item := range items {
+		text, isString := item.(string)
+		if !isString {
+			return nil, false
+		}
+		list = append(list, text)
+	}
+	return list, true
 }
 
 // otelCollectorConfig generates the OTel Collector YAML configuration.

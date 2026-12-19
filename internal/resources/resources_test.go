@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -2768,6 +2769,175 @@ func TestEnrichConfigWithOTelMetrics_LeavesNonObjectUntouched(t *testing.T) {
 
 	if got := cfg["diagnostics"].(map[string]interface{})["otel"]; got != "off" {
 		t.Errorf("diagnostics.otel = %v, want the original \"off\"", got)
+	}
+}
+
+// diagnostics.otel only configures the exporter. OpenClaw bundles the
+// diagnostics-otel plugin disabled, so the operator-only path has to enable
+// it too, or the collector sidecar never receives a metric point (#663).
+func TestEnrichConfigWithOTelMetrics_EnablesDiagnosticsOTelPlugin(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{name: "empty config", input: `{}`},
+		{name: "partial otel block", input: `{"diagnostics":{"otel":{"enabled":true}}}`},
+		{name: "user endpoint", input: `{"diagnostics":{"otel":{"endpoint":"http://my-collector:4318"}}}`},
+		{name: "plugins enabled", input: `{"plugins":{"enabled":true}}`},
+		{name: "other plugin entries", input: `{"plugins":{"entries":{"voice-call":{"enabled":true}}}}`},
+		{name: "entry without enabled", input: `{"plugins":{"entries":{"diagnostics-otel":{"config":{}}}}}`},
+		{name: "entry already enabled", input: `{"plugins":{"entries":{"diagnostics-otel":{"enabled":true}}}}`},
+		{name: "empty allowlist", input: `{"plugins":{"allow":[]}}`},
+		{name: "allowlist names the plugin", input: `{"plugins":{"allow":["voice-call","diagnostics-otel"]}}`},
+		{name: "denylist names another plugin", input: `{"plugins":{"deny":["voice-call"]}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := enrichConfigWithOTelMetrics([]byte(tt.input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg map[string]interface{}
+			if err := json.Unmarshal(out, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			plugins, _ := cfg["plugins"].(map[string]interface{})
+			entries, _ := plugins["entries"].(map[string]interface{})
+			entry, _ := entries[DiagnosticsOTelPluginID].(map[string]interface{})
+			if entry["enabled"] != true {
+				t.Errorf("plugins.entries.%s.enabled = %v, want true (config: %s)",
+					DiagnosticsOTelPluginID, entry["enabled"], out)
+			}
+		})
+	}
+}
+
+// Enabling the plugin must not drop anything the user wrote next to it.
+func TestEnrichConfigWithOTelMetrics_PluginEnablePreservesUserPluginConfig(t *testing.T) {
+	input := []byte(`{"plugins":{"allow":["voice-call","diagnostics-otel"],"deny":["matrix"],` +
+		`"entries":{"voice-call":{"enabled":true,"config":{"provider":"mock"}},` +
+		`"diagnostics-otel":{"config":{"keep":"me"}}}}}`)
+	out, err := enrichConfigWithOTelMetrics(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got map[string]interface{}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]interface{}{
+		"allow": []interface{}{"voice-call", "diagnostics-otel"},
+		"deny":  []interface{}{"matrix"},
+		"entries": map[string]interface{}{
+			"voice-call": map[string]interface{}{
+				"enabled": true,
+				"config":  map[string]interface{}{"provider": "mock"},
+			},
+			"diagnostics-otel": map[string]interface{}{
+				"enabled": true,
+				"config":  map[string]interface{}{"keep": "me"},
+			},
+		},
+	}
+	if !reflect.DeepEqual(got["plugins"], want) {
+		t.Errorf("plugins = %v, want %v", got["plugins"], want)
+	}
+}
+
+// Every way OpenClaw lets a user keep the plugin off stays authoritative, and
+// a plugins value in a shape the merge does not understand is left exactly as
+// written. The exporter settings are still filled in: they are inert while the
+// plugin is off, and they are what the user gets back by re-enabling it.
+func TestEnrichConfigWithOTelMetrics_PreservesPluginOptOut(t *testing.T) {
+	tests := []struct {
+		name    string
+		plugins string
+	}{
+		{name: "entry disabled", plugins: `{"entries":{"diagnostics-otel":{"enabled":false}}}`},
+		{name: "entry enabled is not a boolean", plugins: `{"entries":{"diagnostics-otel":{"enabled":"no"}}}`},
+		{name: "plugins disabled", plugins: `{"enabled":false}`},
+		{name: "plugins enabled is not a boolean", plugins: `{"enabled":"false"}`},
+		{name: "denylisted", plugins: `{"deny":["diagnostics-otel"]}`},
+		{name: "allowlist omits the plugin", plugins: `{"allow":["voice-call"]}`},
+		{name: "allowlist is not a list", plugins: `{"allow":"diagnostics-otel"}`},
+		{name: "allowlist holds a non-string", plugins: `{"allow":[1]}`},
+		{name: "denylist is not a list", plugins: `{"deny":{}}`},
+		{name: "entries is not an object", plugins: `{"entries":[]}`},
+		{name: "entry is not an object", plugins: `{"entries":{"diagnostics-otel":true}}`},
+		{name: "plugins is not an object", plugins: `"off"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := enrichConfigWithOTelMetrics([]byte(`{"plugins":` + tt.plugins + `}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]interface{}
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatal(err)
+			}
+			var want interface{}
+			if err := json.Unmarshal([]byte(tt.plugins), &want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got["plugins"], want) {
+				t.Errorf("plugins = %v, want it untouched: %v", got["plugins"], want)
+			}
+			otel := got["diagnostics"].(map[string]interface{})["otel"].(map[string]interface{})
+			if otel["enabled"] != true {
+				t.Errorf("diagnostics.otel.enabled = %v, want true", otel["enabled"])
+			}
+		})
+	}
+}
+
+// The two diagnostics.otel opt-outs that already left the config alone must
+// not gain a plugin entry either.
+func TestEnrichConfigWithOTelMetrics_OTelOptOutAddsNoPluginEntry(t *testing.T) {
+	for _, input := range []string{
+		`{"diagnostics":{"otel":{"enabled":false}}}`,
+		`{"diagnostics":{"otel":"off"}}`,
+	} {
+		out, err := enrichConfigWithOTelMetrics([]byte(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg map[string]interface{}
+		if err := json.Unmarshal(out, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasPlugins := cfg["plugins"]; hasPlugins {
+			t.Errorf("input %s: no plugins block should be injected, got %v", input, cfg["plugins"])
+		}
+	}
+}
+
+// The plugin entry has to reach the rendered openclaw.json of a default
+// instance, and must not appear when metrics are disabled on the CR.
+func TestBuildConfigMap_DiagnosticsOTelPluginFollowsMetrics(t *testing.T) {
+	pluginEnabled := func(t *testing.T, instance *openclawv1alpha1.OpenClawInstance) interface{} {
+		t.Helper()
+		cm := BuildConfigMap(instance, "", nil)
+		var parsed map[string]interface{}
+		if err := json.Unmarshal([]byte(cm.Data["openclaw.json"]), &parsed); err != nil {
+			t.Fatalf("failed to parse config: %v", err)
+		}
+		plugins, _ := parsed["plugins"].(map[string]interface{})
+		entries, _ := plugins["entries"].(map[string]interface{})
+		entry, _ := entries[DiagnosticsOTelPluginID].(map[string]interface{})
+		return entry["enabled"]
+	}
+
+	if got := pluginEnabled(t, newTestInstance("cm-otel-plugin")); got != true {
+		t.Errorf("default instance: plugins.entries.%s.enabled = %v, want true", DiagnosticsOTelPluginID, got)
+	}
+
+	instance := newTestInstance("cm-otel-plugin-off")
+	disabled := false
+	instance.Spec.Observability.Metrics.Enabled = &disabled
+	if got := pluginEnabled(t, instance); got != nil {
+		t.Errorf("metrics disabled: plugins.entries.%s.enabled = %v, want it absent", DiagnosticsOTelPluginID, got)
 	}
 }
 
