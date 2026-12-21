@@ -658,15 +658,15 @@ func buildInitContainers(instance *openclawv1alpha1.OpenClawInstance, externalWo
 
 	// uv + pip init containers:
 	// - init-uv: copies uv binary so agents can "uv tool install" CLI tools
-	// - init-pip: bootstraps pip via ensurepip so agents can "pip install <pkg>"
-	//   (PIP_USER=1 makes pip write to the writable ~/.local/ PVC subpath)
-	// - init-plugin-runtime-deps: points bundled-plugin imports of "openclaw"
-	//   at the current container image so version upgrades don't crash loop (#462).
+	// - init-pip-plugin-runtime-deps: one container in the OpenClaw image that
+	//   first bootstraps pip via ensurepip so agents can "pip install <pkg>"
+	//   (PIP_USER=1 makes pip write to the writable ~/.local/ PVC subpath),
+	//   then points bundled-plugin imports of "openclaw" at the current
+	//   container image so version upgrades don't crash loop (#462).
 	initContainers = append(
 		initContainers,
 		buildUvInitContainer(instance),
-		buildPipInitContainer(instance),
-		buildPluginRuntimeDepsInitContainer(instance),
+		buildPipPluginRuntimeDepsInitContainer(instance),
 	)
 
 	// Runtime dependency init containers (run before skills so skills can use pnpm/python)
@@ -1906,23 +1906,101 @@ func buildUvInitContainer(instance *openclawv1alpha1.OpenClawInstance) corev1.Co
 	}
 }
 
-// buildPipInitContainer creates an init container that bootstraps pip via ensurepip.
-// Uses the same image as the main container so pip targets the correct Python version.
-// Combined with PIP_USER=1 env var, "pip install <pkg>" writes to the writable
-// ~/.local/ PVC subpath. Runs on every pod start (fast, no network needed).
+// PipPluginRuntimeDepsInitContainerName is the name of the init container
+// that bootstraps pip and points bundled-plugin imports of "openclaw" at the
+// current image. Earlier operator versions ran these two steps as the
+// separate init containers init-pip and init-plugin-runtime-deps.
+const PipPluginRuntimeDepsInitContainerName = "init-pip-plugin-runtime-deps"
+
+// pipUpToDateCheck is the Python program the pip step runs first. It exits 0
+// only when "ensurepip --upgrade --user" would not change anything: Python
+// 3.12 or later, where ensurepip installs pip alone, and an installed pip at
+// least as new as the one ensurepip bundles. Any error, such as a missing
+// ensurepip module or no pip metadata, exits non-zero, so ensurepip runs.
+const pipUpToDateCheck = `
+import sys, ensurepip
+from importlib.metadata import version
+def v(s): return tuple(map(int, s.split(".")))
+sys.exit(sys.version_info < (3, 12) or v(version("pip")) < v(ensurepip.version()))
+`
+
+// pipPluginRuntimeDepsInitScript is the script of the
+// PipPluginRuntimeDepsInitContainerName init container. See
+// buildPipPluginRuntimeDepsInitContainer.
+const pipPluginRuntimeDepsInitScript = `# Step 1, pip: never fails the pod start.
+if python3 -c '` + pipUpToDateCheck + `' >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1; then
+  echo "pip is already up to date, skipping ensurepip"
+else
+  python3 -m ensurepip --upgrade --user 2>/dev/null || echo "ensurepip unavailable, skipping"
+fi
+# Step 2, plugin runtime deps: runs on every start and fails it on error.
+set -e
+mkdir -p /data/plugin-runtime-deps/node_modules
+ln -sfn /app /data/plugin-runtime-deps/node_modules/openclaw`
+
+// buildPipPluginRuntimeDepsInitContainer creates one init container, in the
+// same image as the main container, that runs two steps in this order. They
+// used to be the init containers init-pip and init-plugin-runtime-deps, which
+// ran one after the other in the same image; one container saves a container
+// create and start on every pod start. Each step keeps its own failure
+// behavior.
+//
+// Step 1 bootstraps pip via ensurepip. The image's own python3 runs it, so pip
+// targets the correct Python version. Combined with the PIP_USER=1 env var of
+// the main container, "pip install <pkg>" writes to the writable ~/.local/
+// PVC subpath. The step never fails the pod start: when the image has no
+// python3 or no usable ensurepip, it logs "ensurepip unavailable, skipping".
+//
+// ensurepip is skipped when running it would not change anything: the Python
+// version is 3.12 or later (older versions also install setuptools, which the
+// check does not look at), the installed pip is at least the version
+// ensurepip would install, and pip runs ("python3 -m pip --version"), all
+// under the same python3 and the same HOME. Otherwise ensurepip runs as
+// before, so a volume prepared by an older image still gets the newer pip of
+// the current image, and a Python version change (a different user site
+// directory) gets a fresh pip. Any error in the check counts as "not up to
+// date". The cheap version check runs first, so images without ensurepip or
+// without pip do not pay for the slower "pip --version".
 //
 // HOME is set to /data (the full data volume mount) so ensurepip --user
 // resolves ~/.local to /data/.local. This avoids a SubPath mount that kubelet
 // would otherwise create as root:root on hostPath-backed PVCs where fsGroup
 // is not applied. The resulting files land in the same PVC location the main
 // container reads via its SubPath .local mount. See #448.
-func buildPipInitContainer(instance *openclawv1alpha1.OpenClawInstance) corev1.Container {
-	script := `python3 -m ensurepip --upgrade --user 2>/dev/null || echo "ensurepip unavailable, skipping"`
-
+//
+// Step 2 points the bundled-plugin runtime-dep lookup path at the current
+// container image. OpenClaw ships bundled plugin extensions under
+// ~/.openclaw/plugin-runtime-deps/openclaw-<version>-<hash>/dist/extensions/.
+// These extensions import "openclaw/..." as bare ESM specifiers. Node's
+// resolver walks up the tree looking for `openclaw` in node_modules. Without
+// this symlink, the resolver either finds nothing or falls back to a stale
+// npm-cached package from an earlier image version on the PVC, causing
+// crash loops like "Cannot find package 'openclaw'" or "Package subpath
+// '...' is not defined by exports" after an image upgrade (#462).
+//
+// The symlink ~/.openclaw/plugin-runtime-deps/node_modules/openclaw -> /app
+// is version-agnostic: Node's resolver finds it from any
+// openclaw-<version>-<hash>/ subdirectory, and the target always resolves
+// against /app in the main container (the current image's openclaw package).
+// The step runs on every start, whatever step 1 did, so an image upgrade
+// cannot leave a stale link behind, and it fails the pod start on any error
+// (set -e). ln -sfn is idempotent, so re-running it is safe. It writes only
+// absolute paths under /data, so the HOME of step 1 does not affect it.
+//
+// The container mounts the volumes both former containers mounted: the data
+// volume in full at /data and the pod's /tmp emptyDir, which ensurepip uses
+// for its temporary files. runAsNonRoot is true, the value init-pip had;
+// init-plugin-runtime-deps used the pod's runAsNonRoot. The two differ only
+// when the pod sets runAsNonRoot: false, and then both ran as the same pod
+// UID, which init-pip already required to be non-root, so a pod that started
+// before still starts. When the gateway has a containerSecurityContext.runAsUser,
+// buildInitContainers sets runAsUser and runAsNonRoot from it, as it did for
+// both former containers.
+func buildPipPluginRuntimeDepsInitContainer(instance *openclawv1alpha1.OpenClawInstance) corev1.Container {
 	return corev1.Container{
-		Name:                     "init-pip",
+		Name:                     PipPluginRuntimeDepsInitContainerName,
 		Image:                    GetImage(instance),
-		Command:                  []string{"sh", "-c", script},
+		Command:                  []string{"sh", "-c", pipPluginRuntimeDepsInitScript},
 		ImagePullPolicy:          getPullPolicy(instance),
 		TerminationMessagePath:   corev1.TerminationMessagePathDefault,
 		TerminationMessagePolicy: corev1.TerminationMessageReadFile,
@@ -1944,55 +2022,6 @@ func buildPipInitContainer(instance *openclawv1alpha1.OpenClawInstance) corev1.C
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: "data", MountPath: "/data"},
 			{Name: "tmp", MountPath: "/tmp"},
-		},
-	}
-}
-
-// buildPluginRuntimeDepsInitContainer creates an init container that points the
-// bundled-plugin runtime-dep lookup path at the current container image.
-//
-// OpenClaw ships bundled plugin extensions under
-// ~/.openclaw/plugin-runtime-deps/openclaw-<version>-<hash>/dist/extensions/.
-// These extensions import "openclaw/..." as bare ESM specifiers. Node's
-// resolver walks up the tree looking for `openclaw` in node_modules. Without
-// this symlink, the resolver either finds nothing or falls back to a stale
-// npm-cached package from an earlier image version on the PVC, causing
-// crash loops like "Cannot find package 'openclaw'" or "Package subpath
-// '...' is not defined by exports" after an image upgrade (#462).
-//
-// The symlink ~/.openclaw/plugin-runtime-deps/node_modules/openclaw -> /app
-// is version-agnostic: Node's resolver finds it from any
-// openclaw-<version>-<hash>/ subdirectory, and the target always resolves
-// against /app in the main container (the current image's openclaw package).
-//
-// ln -sfn is idempotent, so re-running on every pod start is safe. Using
-// HOME=/data is unnecessary -- this container only writes under /data.
-func buildPluginRuntimeDepsInitContainer(instance *openclawv1alpha1.OpenClawInstance) corev1.Container {
-	script := `set -e
-mkdir -p /data/plugin-runtime-deps/node_modules
-ln -sfn /app /data/plugin-runtime-deps/node_modules/openclaw`
-
-	return corev1.Container{
-		Name:                     "init-plugin-runtime-deps",
-		Image:                    GetImage(instance),
-		Command:                  []string{"sh", "-c", script},
-		ImagePullPolicy:          getPullPolicy(instance),
-		TerminationMessagePath:   corev1.TerminationMessagePathDefault,
-		TerminationMessagePolicy: corev1.TerminationMessageReadFile,
-		Resources:                corev1.ResourceRequirements{},
-		SecurityContext: &corev1.SecurityContext{
-			AllowPrivilegeEscalation: Ptr(false),
-			ReadOnlyRootFilesystem:   Ptr(true),
-			RunAsNonRoot:             Ptr(podRunAsNonRoot(instance)),
-			Capabilities: &corev1.Capabilities{
-				Drop: []corev1.Capability{"ALL"},
-			},
-			SeccompProfile: &corev1.SeccompProfile{
-				Type: corev1.SeccompProfileTypeRuntimeDefault,
-			},
-		},
-		VolumeMounts: []corev1.VolumeMount{
-			{Name: "data", MountPath: "/data"},
 		},
 	}
 }

@@ -1542,6 +1542,28 @@ func TestValidateCreate_InitContainers_ReservedName_InitPython(t *testing.T) {
 	}
 }
 
+// init-pip-plugin-runtime-deps replaced init-plugin-runtime-deps. Earlier
+// operator versions still render the old name, so both stay reserved.
+func TestValidateCreate_InitContainers_ReservedName_PipPluginRuntimeDeps(t *testing.T) {
+	for _, name := range []string{"init-pip-plugin-runtime-deps", "init-plugin-runtime-deps"} {
+		t.Run(name, func(t *testing.T) {
+			v := &OpenClawInstanceValidator{}
+			instance := newTestInstance()
+			instance.Spec.InitContainers = []corev1.Container{
+				{Name: name, Image: "busybox:1.37"},
+			}
+
+			_, err := v.ValidateCreate(context.Background(), instance)
+			if err == nil {
+				t.Fatalf("expected error for reserved init container name %q", name)
+			}
+			if !strings.Contains(err.Error(), "reserved") {
+				t.Fatalf("error should mention reserved, got: %v", err)
+			}
+		})
+	}
+}
+
 func TestValidateCreate_InitContainers_EmptyName(t *testing.T) {
 	v := &OpenClawInstanceValidator{}
 	instance := newTestInstance()

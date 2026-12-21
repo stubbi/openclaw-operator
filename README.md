@@ -1118,6 +1118,16 @@ The uv bootstrap preserves existing binaries and gateway-side symlink pins.
 It replaces a symlink only when its target is known to be missing in the
 shared data volume.
 
+Every pod start also runs `init-pip-plugin-runtime-deps` in the OpenClaw image.
+It first bootstraps pip for `pip install` with `python3 -m ensurepip --upgrade
+--user`, then points `~/.openclaw/plugin-runtime-deps/node_modules/openclaw` at
+the image's `/app` so bundled plugins resolve against the running version.
+ensurepip is skipped when pip already runs under the image's `python3` (Python
+3.12 or later) and is at least as new as the pip that ensurepip would install.
+A missing `python3` or `ensurepip` is not an error; a failed symlink step stops
+the pod start. Earlier operator versions ran the two steps as the separate init
+containers `init-pip` and `init-plugin-runtime-deps`.
+
 ### Custom init containers and sidecars
 
 Add custom init containers (run after operator-managed ones) and sidecar containers:

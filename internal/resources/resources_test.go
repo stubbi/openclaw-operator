@@ -880,8 +880,8 @@ func TestBuildStatefulSet_ConfigVolume_RawConfig(t *testing.T) {
 
 	// Init container should copy config from ConfigMap to data volume
 	initContainers := sts.Spec.Template.Spec.InitContainers
-	if len(initContainers) != 7 {
-		t.Fatalf("expected 7 init containers (init-data-owner + init-config + init-uv + init-pip + init-plugin-runtime-deps + init-tmp-dir + otel-collector), got %d", len(initContainers))
+	if len(initContainers) != 6 {
+		t.Fatalf("expected 6 init containers (init-data-owner + init-config + init-uv + init-pip-plugin-runtime-deps + init-tmp-dir + otel-collector), got %d", len(initContainers))
 	}
 	initC := initContainers[1]
 	if initC.Name != "init-config" {
@@ -925,8 +925,8 @@ func TestBuildStatefulSet_ConfigVolume_ConfigMapRef(t *testing.T) {
 	// The controller reads the external CM and writes enriched content into the
 	// operator-managed CM under "openclaw.json", so the init container always uses that key.
 	initContainers := sts.Spec.Template.Spec.InitContainers
-	if len(initContainers) != 7 {
-		t.Fatalf("expected 7 init containers (init-data-owner + init-config + init-uv + init-pip + init-plugin-runtime-deps + init-tmp-dir + otel-collector), got %d", len(initContainers))
+	if len(initContainers) != 6 {
+		t.Fatalf("expected 6 init containers (init-data-owner + init-config + init-uv + init-pip-plugin-runtime-deps + init-tmp-dir + otel-collector), got %d", len(initContainers))
 	}
 	initC := initContainers[1]
 	assertVolumeMount(t, initC.VolumeMounts, "data", "/data")
@@ -960,8 +960,8 @@ func TestBuildStatefulSet_ConfigMapRef_DefaultKey(t *testing.T) {
 
 	// Init container should use "openclaw.json" (operator-managed key)
 	initContainers := sts.Spec.Template.Spec.InitContainers
-	if len(initContainers) != 7 {
-		t.Fatalf("expected 7 init containers (init-data-owner + init-config + init-uv + init-pip + init-plugin-runtime-deps + init-tmp-dir + otel-collector), got %d", len(initContainers))
+	if len(initContainers) != 6 {
+		t.Fatalf("expected 6 init containers (init-data-owner + init-config + init-uv + init-pip-plugin-runtime-deps + init-tmp-dir + otel-collector), got %d", len(initContainers))
 	}
 	expectedPrefix := "cp /config/'openclaw.json' /data/openclaw.json"
 	if !strings.HasPrefix(initContainers[1].Command[2], expectedPrefix) {
@@ -984,9 +984,9 @@ func TestBuildStatefulSet_VanillaDeployment_HasInitContainer(t *testing.T) {
 
 	sts := BuildStatefulSet(instance, "", nil, nil, nil)
 
-	// Vanilla deployments get init-data-owner + init-config + init-uv + init-pip + init-plugin-runtime-deps + init-tmp-dir + otel-collector
-	if len(sts.Spec.Template.Spec.InitContainers) != 7 {
-		t.Fatalf("expected 7 init containers for vanilla deployment, got %d", len(sts.Spec.Template.Spec.InitContainers))
+	// Vanilla deployments get init-data-owner + init-config + init-uv + init-pip-plugin-runtime-deps + init-tmp-dir + otel-collector
+	if len(sts.Spec.Template.Spec.InitContainers) != 6 {
+		t.Fatalf("expected 6 init containers for vanilla deployment, got %d", len(sts.Spec.Template.Spec.InitContainers))
 	}
 	if sts.Spec.Template.Spec.InitContainers[1].Name != "init-config" {
 		t.Errorf("init container name = %q, want %q", sts.Spec.Template.Spec.InitContainers[1].Name, "init-config")
@@ -6094,7 +6094,8 @@ func TestBuildStatefulSet_InitUvRestrictsCredentialModes(t *testing.T) {
 }
 
 // TestBuildStatefulSet_InitUvPipMountFullDataVolume verifies that init-uv and
-// init-pip mount the data PVC in full (not via SubPath .local). This is
+// init-pip-plugin-runtime-deps mount the data PVC in full (not via SubPath
+// .local). This is
 // required so that on hostPath-backed storage (where fsGroup is not applied),
 // the init containers create .local, .cache, and skills subdirectories with
 // the pod UID as owner. Every downstream container that mounts these paths via
@@ -6110,7 +6111,7 @@ func TestBuildStatefulSet_InitUvPipMountFullDataVolume(t *testing.T) {
 		switch c.Name {
 		case "init-uv":
 			initUv = c
-		case "init-pip":
+		case PipPluginRuntimeDepsInitContainerName:
 			initPip = c
 		}
 	}
@@ -6118,7 +6119,7 @@ func TestBuildStatefulSet_InitUvPipMountFullDataVolume(t *testing.T) {
 		t.Fatal("init-uv container not found")
 	}
 	if initPip == nil {
-		t.Fatal("init-pip container not found")
+		t.Fatal("init-pip-plugin-runtime-deps container not found")
 	}
 
 	// Both init containers must mount data in full at /data with no SubPath,
@@ -6147,7 +6148,8 @@ func TestBuildStatefulSet_InitUvPipMountFullDataVolume(t *testing.T) {
 	assertDataMountFull(t, initPip)
 
 	// init-uv must pre-create all SubPath subdirectories so every downstream
-	// container (main, init-pip, init-skills, ...) inherits UID ownership.
+	// container (main, init-pip-plugin-runtime-deps, init-skills, ...) inherits
+	// UID ownership.
 	script := ""
 	if len(initUv.Command) >= 3 {
 		script = initUv.Command[2]
@@ -6158,8 +6160,9 @@ func TestBuildStatefulSet_InitUvPipMountFullDataVolume(t *testing.T) {
 		}
 	}
 
-	// init-pip must set HOME=/data so ensurepip --user writes to /data/.local
-	// (not /home/openclaw/.local, which would be an unmounted path now).
+	// init-pip-plugin-runtime-deps must set HOME=/data so ensurepip --user
+	// writes to /data/.local (not /home/openclaw/.local, which would be an
+	// unmounted path now).
 	var homeEnv string
 	for _, e := range initPip.Env {
 		if e.Name == "HOME" {
@@ -6167,13 +6170,13 @@ func TestBuildStatefulSet_InitUvPipMountFullDataVolume(t *testing.T) {
 		}
 	}
 	if homeEnv != "/data" {
-		t.Errorf("init-pip HOME = %q, want %q (so ~/.local resolves to /data/.local)", homeEnv, "/data")
+		t.Errorf("init-pip-plugin-runtime-deps HOME = %q, want %q (so ~/.local resolves to /data/.local)", homeEnv, "/data")
 	}
 }
 
 // TestBuildStatefulSet_PluginRuntimeDepsSymlink verifies that every StatefulSet
-// includes the init-plugin-runtime-deps container, which points the bundled-plugin
-// openclaw import at the current container image. Without this symlink, bundled
+// includes the init-pip-plugin-runtime-deps container, which points the
+// bundled-plugin openclaw import at the current container image. Without this symlink, bundled
 // plugins (e.g. discord) crash loop after an image upgrade because they resolve
 // "openclaw" against the stale npm-cached package on the PVC.
 // See https://github.com/paperclipinc/openclaw-operator/issues/462.
@@ -6183,19 +6186,19 @@ func TestBuildStatefulSet_PluginRuntimeDepsSymlink(t *testing.T) {
 
 	var c *corev1.Container
 	for i := range sts.Spec.Template.Spec.InitContainers {
-		if sts.Spec.Template.Spec.InitContainers[i].Name == "init-plugin-runtime-deps" {
+		if sts.Spec.Template.Spec.InitContainers[i].Name == PipPluginRuntimeDepsInitContainerName {
 			c = &sts.Spec.Template.Spec.InitContainers[i]
 			break
 		}
 	}
 	if c == nil {
-		t.Fatal("init-plugin-runtime-deps container not found")
+		t.Fatal("init-pip-plugin-runtime-deps container not found")
 	}
 
 	// Must use the OpenClaw image so /app resolves correctly in the main container
 	// (the symlink target is evaluated at access time in whatever container dereferences it).
 	if c.Image != GetImage(instance) {
-		t.Errorf("init-plugin-runtime-deps image = %q, want %q", c.Image, GetImage(instance))
+		t.Errorf("init-pip-plugin-runtime-deps image = %q, want %q", c.Image, GetImage(instance))
 	}
 
 	// Must mount data at /data in full (not via SubPath). The symlink must land at
@@ -6205,14 +6208,14 @@ func TestBuildStatefulSet_PluginRuntimeDepsSymlink(t *testing.T) {
 	assertVolumeMount(t, c.VolumeMounts, "data", "/data")
 	for _, m := range c.VolumeMounts {
 		if m.Name == "data" && m.SubPath != "" {
-			t.Errorf("init-plugin-runtime-deps data mount must not use SubPath, got %q", m.SubPath)
+			t.Errorf("init-pip-plugin-runtime-deps data mount must not use SubPath, got %q", m.SubPath)
 		}
 	}
 
 	// Script must be idempotent (mkdir -p + ln -sfn) so re-running on every pod
 	// start is safe, and must create the version-agnostic symlink.
 	if len(c.Command) != 3 {
-		t.Fatalf("init-plugin-runtime-deps command = %v, want [sh -c <script>]", c.Command)
+		t.Fatalf("init-pip-plugin-runtime-deps command = %v, want [sh -c <script>]", c.Command)
 	}
 	script := c.Command[2]
 	if !strings.Contains(script, "mkdir -p /data/plugin-runtime-deps/node_modules") {
@@ -6224,10 +6227,10 @@ func TestBuildStatefulSet_PluginRuntimeDepsSymlink(t *testing.T) {
 
 	// Security context should match the other read-only init containers.
 	if c.SecurityContext == nil {
-		t.Fatal("init-plugin-runtime-deps security context is nil")
+		t.Fatal("init-pip-plugin-runtime-deps security context is nil")
 	}
 	if c.SecurityContext.ReadOnlyRootFilesystem == nil || !*c.SecurityContext.ReadOnlyRootFilesystem {
-		t.Error("init-plugin-runtime-deps should have ReadOnlyRootFilesystem=true")
+		t.Error("init-pip-plugin-runtime-deps should have ReadOnlyRootFilesystem=true")
 	}
 }
 
@@ -8323,8 +8326,8 @@ func TestBuildStatefulSet_CustomInitContainers_AfterOperatorManaged(t *testing.T
 	sts := BuildStatefulSet(instance, "", nil, nil, nil)
 	initContainers := sts.Spec.Template.Spec.InitContainers
 
-	if len(initContainers) != 9 {
-		t.Fatalf("expected 9 init containers, got %d", len(initContainers))
+	if len(initContainers) != 8 {
+		t.Fatalf("expected 8 init containers, got %d", len(initContainers))
 	}
 	if initContainers[0].Name != "init-data-owner" {
 		t.Errorf("initContainers[0] = %q, want init-data-owner", initContainers[0].Name)
@@ -8335,23 +8338,20 @@ func TestBuildStatefulSet_CustomInitContainers_AfterOperatorManaged(t *testing.T
 	if initContainers[2].Name != "init-uv" {
 		t.Errorf("initContainers[2] = %q, want init-uv", initContainers[2].Name)
 	}
-	if initContainers[3].Name != "init-pip" {
-		t.Errorf("initContainers[3] = %q, want init-pip", initContainers[3].Name)
+	if initContainers[3].Name != "init-pip-plugin-runtime-deps" {
+		t.Errorf("initContainers[3] = %q, want init-pip-plugin-runtime-deps", initContainers[3].Name)
 	}
-	if initContainers[4].Name != "init-plugin-runtime-deps" {
-		t.Errorf("initContainers[4] = %q, want init-plugin-runtime-deps", initContainers[4].Name)
+	if initContainers[4].Name != "init-skills" {
+		t.Errorf("initContainers[4] = %q, want init-skills", initContainers[4].Name)
 	}
-	if initContainers[5].Name != "init-skills" {
-		t.Errorf("initContainers[5] = %q, want init-skills", initContainers[5].Name)
+	if initContainers[5].Name != "init-tmp-dir" {
+		t.Errorf("initContainers[5] = %q, want init-tmp-dir", initContainers[5].Name)
 	}
-	if initContainers[6].Name != "init-tmp-dir" {
-		t.Errorf("initContainers[6] = %q, want init-tmp-dir", initContainers[6].Name)
+	if initContainers[6].Name != "otel-collector" {
+		t.Errorf("initContainers[6] = %q, want otel-collector", initContainers[6].Name)
 	}
-	if initContainers[7].Name != "otel-collector" {
-		t.Errorf("initContainers[7] = %q, want otel-collector", initContainers[7].Name)
-	}
-	if initContainers[8].Name != "user-init" {
-		t.Errorf("initContainers[8] = %q, want user-init", initContainers[8].Name)
+	if initContainers[7].Name != "user-init" {
+		t.Errorf("initContainers[7] = %q, want user-init", initContainers[7].Name)
 	}
 }
 
@@ -8691,7 +8691,7 @@ func TestBuildStatefulSet_RuntimeDeps_InitContainerOrder(t *testing.T) {
 	sts := BuildStatefulSet(instance, "", nil, nil, nil)
 	initContainers := sts.Spec.Template.Spec.InitContainers
 
-	expected := []string{"init-data-owner", "init-config", "init-uv", "init-pip", "init-plugin-runtime-deps", "init-pnpm", "init-python", "init-skills", "init-tmp-dir", "otel-collector", "user-init"}
+	expected := []string{"init-data-owner", "init-config", "init-uv", "init-pip-plugin-runtime-deps", "init-pnpm", "init-python", "init-skills", "init-tmp-dir", "otel-collector", "user-init"}
 	if len(initContainers) != len(expected) {
 		t.Fatalf("expected %d init containers, got %d: %v", len(expected), len(initContainers),
 			func() []string {
