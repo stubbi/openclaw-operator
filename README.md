@@ -1125,8 +1125,17 @@ the image's `/app` so bundled plugins resolve against the running version.
 ensurepip is skipped when pip already runs under the image's `python3` (Python
 3.12 or later) and is at least as new as the pip that ensurepip would install.
 A missing `python3` or `ensurepip` is not an error; a failed symlink step stops
-the pod start. Earlier operator versions ran the two steps as the separate init
-containers `init-pip` and `init-plugin-runtime-deps`.
+the pod start.
+
+**Upgrade impact:** earlier operator versions ran these two steps as separate
+init containers, `init-pip` and `init-plugin-runtime-deps`. Upgrading the
+operator changes the StatefulSet pod template, so every running instance is
+restarted once when the new operator reconciles it. Plan the operator upgrade
+for a time when that restart is acceptable. Also update everything that selects
+the old container names, such as `kubectl logs -c init-pip`, log queries,
+dashboards and alerts, to `init-pip-plugin-runtime-deps`. The webhook now
+reserves that name, so rename a custom init container that uses it before
+upgrading.
 
 ### Custom init containers and sidecars
 
