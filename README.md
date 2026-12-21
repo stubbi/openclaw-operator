@@ -277,7 +277,7 @@ spec:
       key: openclaw.json
 ```
 
-Config changes are detected via SHA-256 hashing and automatically trigger a rolling update. No manual restart needed.
+Config changes are detected via SHA-256 hashing and automatically trigger a rolling update. No manual restart needed (unless the instance opts into the [`OnDelete` update strategy](#update-strategy)).
 
 ### Gateway proxy
 
@@ -1282,7 +1282,7 @@ If pre-update backup exceeds `backupTimeout` (default `30m`), the operator stops
 
 If full backups consistently exceed the budget, every attempt will abort and the instance will stay on its old version. Set `backupTimeout` above the measured backup duration with headroom for shutdown, scheduling, and retries (for example, `1h` for a measured 35-minute backup). A longer budget also permits longer downtime. Failures set a persistent `AutoUpdateBlocked=True` condition with reason `PreUpdateBackupFailed` as soon as cleanup starts; it remains until a later update passes or skips the backup stage. The operator also records `lastUpdateError` and emits an `AutoUpdateAborted` Warning Event after recovery. See [backup timeout guidance and alerting](docs/backup-restore.md#pre-update-backup-deadline-and-transfer-controls).
 
-Safety mechanisms include failed-version tracking (skips versions that failed health checks), a circuit breaker (pauses after 3 consecutive rollbacks), and snapshot restore when `backupBeforeUpdate` is enabled. Auto-update is a no-op for digest-pinned images (`spec.image.digest`).
+Safety mechanisms include failed-version tracking (skips versions that failed health checks), a circuit breaker (pauses after 3 consecutive rollbacks), and snapshot restore when `backupBeforeUpdate` is enabled. Auto-update is a no-op for digest-pinned images (`spec.image.digest`). Auto-update cannot be combined with the `OnDelete` [update strategy](#update-strategy).
 
 See `status.autoUpdate` for update progress: `kubectl get openclawinstance my-agent -o jsonpath='{.status.autoUpdate}'`
 
@@ -1377,7 +1377,7 @@ These behaviors are always applied - no configuration needed:
 | Browser profiles | When Chromium is enabled, `"default"` and `"chrome"` profiles are auto-configured with the sidecar's CDP endpoint |
 | Tailscale serve config | When Tailscale is enabled, a `tailscale-serve.json` key is added to the ConfigMap for the sidecar's `TS_SERVE_CONFIG` |
 | Tailscale state persistence | When Tailscale is enabled, node identity and TLS certs are persisted to a `<instance>-ts-state` Secret via `TS_KUBE_SECRET` |
-| Config hash rollouts | Config changes trigger rolling updates via SHA-256 hash annotation |
+| Config hash rollouts | Config changes trigger rolling updates via SHA-256 hash annotation (with the `OnDelete` [update strategy](#update-strategy), only when the pod is deleted) |
 | Config restoration | The init container restores config on every pod restart (overwrite or merge mode) |
 
 For the full list of configuration options, see the [API reference](docs/api-reference.md) and the [full sample YAML](config/samples/openclaw_v1alpha1_openclawinstance_full.yaml).
@@ -1653,6 +1653,24 @@ spec:
 ```
 
 A matching `RuntimeClass` resource must exist in the cluster. If unset, the default container runtime is used.
+
+### Update strategy
+
+By default the StatefulSet uses the [`RollingUpdate` update strategy](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#update-strategies): every change to the pod template replaces the pod, and the gateway restarts with it, even when only a sidecar's image changed. Set `OnDelete` when another tool decides when the pod restarts, for example a controller that updates a sidecar image on the running pod:
+
+```yaml
+spec:
+  availability:
+    updateStrategy: OnDelete # default: RollingUpdate
+```
+
+> **Warning:** With `OnDelete` the operator still updates the pod template, but Kubernetes no longer replaces the running pod. You own the rollout of every template change: images, sidecars, env, resources, config changes (the config hash), rotated Secrets (the secret hash), and changes made through `OpenClawSelfConfig`. Until the pod is replaced, it keeps running its old template.
+
+- **Roll the pod:** delete it, for example `kubectl delete pod <instance>-0`. The StatefulSet controller recreates it from the current template. Anything else that recreates the pod, such as suspending and resuming the instance, a node drain or an eviction, also applies the current template. A container that restarts inside the pod keeps the old template.
+- **See what is pending:** while a pod runs an older template, the instance's `StatefulSetReady` condition message says so, for example `1 of 1 pods run an older pod template`. The StatefulSet reports the same in `status.updatedReplicas` and `status.updateRevision`, and each pod's `controller-revision-hash` label names the revision it runs.
+- **Go back:** set `updateStrategy: RollingUpdate`. The switch itself does not change the pod template, but the StatefulSet controller then replaces every pod that runs an older revision, so the gateway restarts once if a template change is pending.
+- `OnDelete` cannot be combined with `spec.autoUpdate.enabled: true`. The API server rejects the combination, because auto-update relies on the StatefulSet to move the pod to the new version.
+- With auto-scaling, pods added by a scale-up start from the current template while the existing pods keep theirs.
 
 ### Pod Annotations
 

@@ -286,3 +286,5 @@ spec:
 ### Config Hash for Rollout
 
 The operator computes a SHA-256 hash of the configuration and stores it as the annotation `openclaw.rocks/config-hash` on the pod template. When the configuration changes, the hash changes, which triggers a rolling update of the Deployment -- even though the Deployment spec itself has not changed. This ensures configuration changes are always picked up without manual restarts.
+
+With `spec.availability.updateStrategy: OnDelete` the StatefulSet uses the `OnDelete` update strategy instead. The hash still changes the pod template, but Kubernetes does not replace the running pod; the change applies when the pod is deleted. The `StatefulSetReady` condition message lists pods that still run an older template.
