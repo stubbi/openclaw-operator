@@ -38,8 +38,8 @@ import (
 // Talos). kind itself uses a hostPath-backed local-path storage class, so a
 // persistent OpenClawInstance running on kind exercises the same code path.
 //
-// The fix mounts the full data volume in init-uv and init-pip (instead of
-// SubPath .local). That lets the non-root init container create .local,
+// The fix mounts the full data volume in init-uv and in the pip helper, now
+// init-pip-plugin-runtime-deps (instead of SubPath .local). That lets the non-root init container create .local,
 // .cache, .config, and skills with UID 1000 ownership before any SubPath
 // mount is attempted. Without this, kubelet creates the missing SubPath
 // directories as root:root and fsGroup cannot chown hostPath volumes.
@@ -58,7 +58,7 @@ var _ = Describe("Init containers on hostPath-backed PVCs (#448)", func() {
 			_ = k8sClient.Delete(ctx, ns)
 		})
 
-		It("Should configure init-uv/init-pip to mount the full data volume (not SubPath .local)", func() {
+		It("Should configure init-uv/init-pip-plugin-runtime-deps to mount the full data volume (not SubPath .local)", func() {
 			if os.Getenv("E2E_SKIP_RESOURCE_VALIDATION") == "true" {
 				Skip("Skipping resource validation in minimal mode")
 			}
@@ -100,12 +100,12 @@ var _ = Describe("Init containers on hostPath-backed PVCs (#448)", func() {
 				switch c.Name {
 				case "init-uv":
 					initUv = c
-				case "init-pip":
+				case resources.PipPluginRuntimeDepsInitContainerName:
 					initPip = c
 				}
 			}
 			Expect(initUv).NotTo(BeNil(), "init-uv container missing from StatefulSet")
-			Expect(initPip).NotTo(BeNil(), "init-pip container missing from StatefulSet")
+			Expect(initPip).NotTo(BeNil(), "init-pip-plugin-runtime-deps container missing from StatefulSet")
 
 			// Neither init container may mount the data PVC via a SubPath.
 			// SubPath directories created by kubelet are root:root on
@@ -139,9 +139,9 @@ var _ = Describe("Init containers on hostPath-backed PVCs (#448)", func() {
 					"init-uv script must pre-create %s with UID 1000 ownership, got:\n%s", dir, script)
 			}
 
-			// init-pip must set HOME=/data so ensurepip --user writes to
-			// /data/.local (the now-mounted path) instead of the old
-			// /home/openclaw/.local SubPath.
+			// init-pip-plugin-runtime-deps must set HOME=/data so ensurepip
+			// --user writes to /data/.local (the now-mounted path) instead of
+			// the old /home/openclaw/.local SubPath.
 			var homeVal string
 			for _, e := range initPip.Env {
 				if e.Name == "HOME" {
@@ -149,7 +149,7 @@ var _ = Describe("Init containers on hostPath-backed PVCs (#448)", func() {
 				}
 			}
 			Expect(homeVal).To(Equal("/data"),
-				"init-pip HOME should be /data so ~/.local resolves to /data/.local")
+				"init-pip-plugin-runtime-deps HOME should be /data so ~/.local resolves to /data/.local")
 
 			Expect(k8sClient.Delete(ctx, instance)).Should(Succeed())
 		})

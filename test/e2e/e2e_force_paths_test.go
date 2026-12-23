@@ -200,8 +200,8 @@ var _ = Describe("OpenClawInstance forcePaths (#500)", func() {
 		oldUID := oldPod.UID
 		Expect(k8sClient.Delete(ctx, oldPod)).To(Succeed())
 
-		// Every instance gets init-uv, init-pip and init-plugin-runtime-deps
-		// unconditionally, so a pod becoming Running is gated on three init
+		// Every instance gets init-uv and init-pip-plugin-runtime-deps
+		// unconditionally, so a pod becoming Running is gated on init
 		// containers doing network and filesystem work. On a loaded kind runner
 		// that has exceeded five minutes with init-uv not yet even started, so
 		// the ceiling is generous here -- a slow runner should not read as a

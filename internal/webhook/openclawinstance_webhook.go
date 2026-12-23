@@ -739,18 +739,21 @@ func validateForcePaths(instance *openclawv1alpha1.OpenClawInstance) error {
 }
 
 // reservedInitContainerNames are names used by operator-managed init containers.
+// init-plugin-runtime-deps is no longer rendered (init-pip-plugin-runtime-deps
+// replaced it) but stays reserved because earlier operator versions render it.
 var reservedInitContainerNames = map[string]bool{
-	"init-data-owner":          true,
-	"init-chromium-data-owner": true,
-	"init-config":              true,
-	"init-pnpm":                true,
-	"init-python":              true,
-	"init-skills":              true,
-	"init-plugins":             true,
-	"init-plugin-scratch":      true,
-	"init-ollama":              true,
-	"init-plugin-runtime-deps": true,
-	"init-tmp-dir":             true,
+	"init-data-owner":              true,
+	"init-chromium-data-owner":     true,
+	"init-config":                  true,
+	"init-pnpm":                    true,
+	"init-python":                  true,
+	"init-skills":                  true,
+	"init-plugins":                 true,
+	"init-plugin-scratch":          true,
+	"init-ollama":                  true,
+	"init-pip-plugin-runtime-deps": true,
+	"init-plugin-runtime-deps":     true,
+	"init-tmp-dir":                 true,
 }
 
 // validateInitContainers checks custom init container names.

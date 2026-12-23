@@ -1118,6 +1118,27 @@ The uv bootstrap preserves existing binaries and gateway-side symlink pins.
 It replaces a symlink only when its target is known to be missing in the
 shared data volume.
 
+Every pod start also runs `init-pip-plugin-runtime-deps` in the OpenClaw image.
+It first bootstraps pip for `pip install` with `python3 -m ensurepip --upgrade
+--user`, then points `~/.openclaw/plugin-runtime-deps/node_modules/openclaw` at
+the image's `/app` so bundled plugins resolve against the running version.
+ensurepip is skipped when pip already runs under the image's `python3` (Python
+3.12 or later) and is at least as new as the pip that ensurepip would install.
+A missing `python3` or `ensurepip` is not an error; a failed symlink step stops
+the pod start.
+
+**Upgrade impact:** earlier operator versions ran these two steps as separate
+init containers, `init-pip` and `init-plugin-runtime-deps`. Upgrading the
+operator changes the StatefulSet pod template. With the default `RollingUpdate`
+strategy, each running instance restarts once when the new operator reconciles
+it. With `OnDelete`, the new helper applies when you replace the pod (see
+[update strategy](#update-strategy)). Plan automatic rollouts or manual pod
+replacement for a time when that restart is acceptable. Also update everything that selects
+the old container names, such as `kubectl logs -c init-pip`, log queries,
+dashboards and alerts, to `init-pip-plugin-runtime-deps`. The webhook now
+reserves that name, so rename a custom init container that uses it before
+upgrading.
+
 ### Custom init containers and sidecars
 
 Add custom init containers (run after operator-managed ones) and sidecar containers:

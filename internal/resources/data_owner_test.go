@@ -85,7 +85,7 @@ func TestDataWriterInitContainersUseMainUID(t *testing.T) {
 					}
 				}
 			}
-			for _, name := range []string{"init-config", "init-uv", "init-pip", "init-plugin-runtime-deps", "init-pnpm", "init-python", "init-skills", "init-plugins"} {
+			for _, name := range []string{"init-config", "init-uv", "init-pip-plugin-runtime-deps", "init-pnpm", "init-python", "init-skills", "init-plugins"} {
 				if !seen[name] {
 					t.Errorf("missing test coverage for %s", name)
 				}
