@@ -1491,6 +1491,9 @@ func (r *OpenClawInstanceReconciler) reconcileStatefulSet(ctx context.Context, i
 			stsCondReason = "StatefulSetNotReady"
 			stsCondMessage = "StatefulSet is not ready yet"
 		}
+		if note := outdatedPodsNote(instance, sts); note != "" {
+			stsCondMessage += "; " + note
+		}
 	}
 
 	meta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
@@ -1516,6 +1519,24 @@ func (r *OpenClawInstanceReconciler) reconcileStatefulSet(ctx context.Context, i
 	).Set(1)
 
 	return nil
+}
+
+// outdatedPodsNote describes pods that still run an older pod template while
+// the StatefulSet uses the OnDelete update strategy. The StatefulSet
+// controller does not replace those pods, so the user has to delete them.
+// It returns "" for RollingUpdate, where the controller replaces them, and
+// while the StatefulSet controller has not yet observed the latest spec, when
+// its replica counts still describe the previous template.
+func outdatedPodsNote(instance *openclawv1alpha1.OpenClawInstance, sts *appsv1.StatefulSet) string {
+	if !resources.IsOnDeleteUpdateStrategy(instance) || sts.Status.ObservedGeneration < sts.Generation {
+		return ""
+	}
+	outdated := sts.Status.Replicas - sts.Status.UpdatedReplicas
+	if outdated <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d of %d pods run an older pod template; with updateStrategy OnDelete they are replaced only when deleted",
+		outdated, sts.Status.Replicas)
 }
 
 // reconcileService reconciles the Service
