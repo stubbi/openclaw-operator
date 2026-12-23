@@ -99,6 +99,7 @@ _Appears in:_
 | `affinity` _[Affinity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.31/#affinity-v1-core)_ | Affinity specifies affinity scheduling rules |  | Optional: \{\} <br /> |
 | `topologySpreadConstraints` _[TopologySpreadConstraint](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.31/#topologyspreadconstraint-v1-core) array_ | TopologySpreadConstraints describes how pods should spread across topology domains |  | Optional: \{\} <br /> |
 | `runtimeClassName` _string_ | RuntimeClassName refers to a RuntimeClass object in the cluster,<br />which should be used to run this pod.<br />If no RuntimeClass resource matches the named class, the pod will not be run.<br />If unset or empty, the default container runtime is used.<br />More info: https://kubernetes.io/docs/concepts/containers/runtime-class/ |  | Optional: \{\} <br /> |
+| `updateStrategy` _[UpdateStrategyType](#updatestrategytype)_ | UpdateStrategy sets the update strategy of the instance StatefulSet,<br />which decides what happens to a running pod when its pod template<br />changes (an image, sidecar, env, resource or config change).<br />"RollingUpdate" (the default) replaces the pod automatically.<br />"OnDelete" keeps the running pod. A pod picks up the current template<br />only when it is deleted, so the caller owns the rollout of every<br />template change, including config changes and changes made through<br />OpenClawSelfConfig. Switching back to RollingUpdate replaces pods that<br />still run an older template. OnDelete cannot be combined with<br />autoUpdate.enabled.<br />More info: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#update-strategies | RollingUpdate | Enum: [RollingUpdate OnDelete] <br />Optional: \{\} <br /> |
 
 
 #### BackupSpec
@@ -1442,6 +1443,24 @@ _Appears in:_
 | `repository` _string_ | Repository is the container image repository. | ghcr.io/astral-sh/uv | Optional: \{\} <br /> |
 | `tag` _string_ | Tag is the container image tag. | 0.6-bookworm-slim | Optional: \{\} <br /> |
 | `digest` _string_ | Digest is the container image digest for supply chain security.<br />When set, it takes precedence over Tag. |  | Optional: \{\} <br /> |
+
+
+#### UpdateStrategyType
+
+_Underlying type:_ _string_
+
+UpdateStrategyType is the update strategy of the instance StatefulSet.
+
+_Validation:_
+- Enum: [RollingUpdate OnDelete]
+
+_Appears in:_
+- [AvailabilitySpec](#availabilityspec)
+
+| Field | Description |
+| --- | --- |
+| `RollingUpdate` | UpdateStrategyRollingUpdate replaces pods automatically when the pod<br />template changes. This is the default.<br /> |
+| `OnDelete` | UpdateStrategyOnDelete keeps running pods when the pod template<br />changes. A pod gets the current template only when it is deleted.<br /> |
 
 
 #### VerifiedPluginSpec

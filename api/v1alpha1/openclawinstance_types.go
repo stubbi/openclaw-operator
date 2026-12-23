@@ -9,6 +9,7 @@ import (
 
 // OpenClawInstanceSpec defines the desired state of OpenClawInstance
 // +kubebuilder:validation:XValidation:rule="!has(self.plugins) || size(self.plugins) == 0 || !has(self.verifiedPlugins) || size(self.verifiedPlugins) == 0",message="plugins and verifiedPlugins are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!(has(self.availability) && has(self.availability.updateStrategy) && self.availability.updateStrategy == 'OnDelete' && has(self.autoUpdate) && has(self.autoUpdate.enabled) && self.autoUpdate.enabled)",message="availability.updateStrategy OnDelete cannot be combined with autoUpdate.enabled: the operator would not roll the pod to the new version"
 type OpenClawInstanceSpec struct {
 	// Registry is the global container image registry override.
 	// When set, this registry replaces the registry part of all container images
@@ -1755,7 +1756,38 @@ type AvailabilitySpec struct {
 	// More info: https://kubernetes.io/docs/concepts/containers/runtime-class/
 	// +optional
 	RuntimeClassName *string `json:"runtimeClassName,omitempty"`
+
+	// UpdateStrategy sets the update strategy of the instance StatefulSet,
+	// which decides what happens to a running pod when its pod template
+	// changes (an image, sidecar, env, resource or config change).
+	//
+	// "RollingUpdate" (the default) replaces the pod automatically.
+	//
+	// "OnDelete" keeps the running pod. A pod picks up the current template
+	// only when it is deleted, so the caller owns the rollout of every
+	// template change, including config changes and changes made through
+	// OpenClawSelfConfig. Switching back to RollingUpdate replaces pods that
+	// still run an older template. OnDelete cannot be combined with
+	// autoUpdate.enabled.
+	// More info: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#update-strategies
+	// +kubebuilder:default=RollingUpdate
+	// +optional
+	UpdateStrategy UpdateStrategyType `json:"updateStrategy,omitempty"`
 }
+
+// UpdateStrategyType is the update strategy of the instance StatefulSet.
+// +kubebuilder:validation:Enum=RollingUpdate;OnDelete
+type UpdateStrategyType string
+
+const (
+	// UpdateStrategyRollingUpdate replaces pods automatically when the pod
+	// template changes. This is the default.
+	UpdateStrategyRollingUpdate UpdateStrategyType = "RollingUpdate"
+
+	// UpdateStrategyOnDelete keeps running pods when the pod template
+	// changes. A pod gets the current template only when it is deleted.
+	UpdateStrategyOnDelete UpdateStrategyType = "OnDelete"
+)
 
 // AutoScalingSpec configures horizontal pod auto-scaling via HPA
 type AutoScalingSpec struct {

@@ -71,9 +71,7 @@ func BuildStatefulSet(instance *openclawv1alpha1.OpenClawInstance, gatewayTokenS
 				WhenDeleted: appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
 				WhenScaled:  appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
 			},
-			UpdateStrategy: appsv1.StatefulSetUpdateStrategy{
-				Type: appsv1.RollingUpdateStatefulSetStrategyType,
-			},
+			UpdateStrategy: buildUpdateStrategy(instance),
 			Selector: &metav1.LabelSelector{
 				MatchLabels: selectorLabels,
 			},
@@ -140,6 +138,26 @@ func BuildStatefulSet(instance *openclawv1alpha1.OpenClawInstance, gatewayTokenS
 	}
 
 	return sts
+}
+
+// IsOnDeleteUpdateStrategy reports whether the instance StatefulSet uses the
+// OnDelete update strategy, so that a pod template change does not replace
+// running pods.
+func IsOnDeleteUpdateStrategy(instance *openclawv1alpha1.OpenClawInstance) bool {
+	return instance.Spec.Availability.UpdateStrategy == openclawv1alpha1.UpdateStrategyOnDelete
+}
+
+// buildUpdateStrategy returns the StatefulSet update strategy selected by
+// spec.availability.updateStrategy. Anything but OnDelete, including an
+// unset field on instances stored before the field existed, renders the
+// RollingUpdate strategy exactly as before. OnDelete carries no
+// rollingUpdate block: the API server rejects one for OnDelete and defaults
+// nothing in its place, so the desired and the stored strategy are equal.
+func buildUpdateStrategy(instance *openclawv1alpha1.OpenClawInstance) appsv1.StatefulSetUpdateStrategy {
+	if IsOnDeleteUpdateStrategy(instance) {
+		return appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType}
+	}
+	return appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType}
 }
 
 // buildPodAnnotations builds the pod annotations for the pod template

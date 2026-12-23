@@ -1313,6 +1313,26 @@ spec:
                       - whenUnsatisfiable
                       type: object
                     type: array
+                  updateStrategy:
+                    default: RollingUpdate
+                    description: |-
+                      UpdateStrategy sets the update strategy of the instance StatefulSet,
+                      which decides what happens to a running pod when its pod template
+                      changes (an image, sidecar, env, resource or config change).
+
+                      "RollingUpdate" (the default) replaces the pod automatically.
+
+                      "OnDelete" keeps the running pod. A pod picks up the current template
+                      only when it is deleted, so the caller owns the rollout of every
+                      template change, including config changes and changes made through
+                      OpenClawSelfConfig. Switching back to RollingUpdate replaces pods that
+                      still run an older template. OnDelete cannot be combined with
+                      autoUpdate.enabled.
+                      More info: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#update-strategies
+                    enum:
+                    - RollingUpdate
+                    - OnDelete
+                    type: string
                 type: object
               backup:
                 description: |-
@@ -10382,6 +10402,12 @@ spec:
             - message: plugins and verifiedPlugins are mutually exclusive
               rule: '!has(self.plugins) || size(self.plugins) == 0 || !has(self.verifiedPlugins)
                 || size(self.verifiedPlugins) == 0'
+            - message: 'availability.updateStrategy OnDelete cannot be combined with
+                autoUpdate.enabled: the operator would not roll the pod to the new
+                version'
+              rule: '!(has(self.availability) && has(self.availability.updateStrategy)
+                && self.availability.updateStrategy == ''OnDelete'' && has(self.autoUpdate)
+                && has(self.autoUpdate.enabled) && self.autoUpdate.enabled)'
           status:
             description: OpenClawInstanceStatus defines the observed state of OpenClawInstance
             properties:
