@@ -1129,9 +1129,11 @@ the pod start.
 
 **Upgrade impact:** earlier operator versions ran these two steps as separate
 init containers, `init-pip` and `init-plugin-runtime-deps`. Upgrading the
-operator changes the StatefulSet pod template, so every running instance is
-restarted once when the new operator reconciles it. Plan the operator upgrade
-for a time when that restart is acceptable. Also update everything that selects
+operator changes the StatefulSet pod template. With the default `RollingUpdate`
+strategy, each running instance restarts once when the new operator reconciles
+it. With `OnDelete`, the new helper applies when you replace the pod (see
+[update strategy](#update-strategy)). Plan automatic rollouts or manual pod
+replacement for a time when that restart is acceptable. Also update everything that selects
 the old container names, such as `kubectl logs -c init-pip`, log queries,
 dashboards and alerts, to `init-pip-plugin-runtime-deps`. The webhook now
 reserves that name, so rename a custom init container that uses it before
