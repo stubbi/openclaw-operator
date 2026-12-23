@@ -17,18 +17,89 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"strings"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	openclawv1alpha1 "github.com/paperclipinc/openclaw-operator/api/v1alpha1"
 )
+
+const (
+	// uncachedInstancePrefix names instances that never reach the cache of the
+	// suite's SelfConfig controller.
+	uncachedInstancePrefix = "uncached-"
+	// staleInstancePrefix names instances whose cached copy predates
+	// spec.selfConfigure.
+	staleInstancePrefix = "stale-"
+)
+
+// laggingCacheClient stands in for a manager cache that has not caught up with
+// the API server. The real cache lags for milliseconds and only sometimes, so
+// a spec that needs the lag names its instance with one of the prefixes above.
+// All other reads and writes go to the manager's client.
+type laggingCacheClient struct {
+	client.Client
+}
+
+func (c laggingCacheClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	instance, ok := obj.(*openclawv1alpha1.OpenClawInstance)
+	if ok && strings.HasPrefix(key.Name, uncachedInstancePrefix) {
+		return apierrors.NewNotFound(openclawv1alpha1.GroupVersion.WithResource("openclawinstances").GroupResource(), key.Name)
+	}
+	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	if ok && strings.HasPrefix(key.Name, staleInstancePrefix) {
+		instance.Spec.SelfConfigure = openclawv1alpha1.SelfConfigureSpec{}
+	}
+	return nil
+}
+
+// TestSelfConfigParentReadErrorIsNotTerminal covers a parent read that fails
+// without an answer: the request must stay open and be retried.
+func TestSelfConfigParentReadErrorIsNotTerminal(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := openclawv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	sc := &openclawv1alpha1.OpenClawSelfConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "req", Namespace: "default"},
+		Spec:       openclawv1alpha1.OpenClawSelfConfigSpec{InstanceRef: "parent", AddSkills: []string{"some-skill"}},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sc).WithStatusSubresource(sc).Build()
+	unavailable := interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return apierrors.NewServiceUnavailable("try again")
+		},
+	})
+	r := &OpenClawSelfConfigReconciler{Client: c, APIReader: unavailable, Scheme: scheme, Recorder: record.NewFakeRecorder(8)}
+
+	key := client.ObjectKeyFromObject(sc)
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); !apierrors.IsServiceUnavailable(err) {
+		t.Fatalf("Reconcile error = %v, want the read error so that the request is retried", err)
+	}
+	got := &openclawv1alpha1.OpenClawSelfConfig{}
+	if err := c.Get(context.Background(), key, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != "" || got.Status.CompletionTime != nil {
+		t.Errorf("status = %+v, want no phase and no completion time", got.Status)
+	}
+}
 
 var _ = Describe("OpenClawSelfConfig Controller", func() {
 	const (
@@ -183,6 +254,56 @@ var _ = Describe("OpenClawSelfConfig Controller", func() {
 		})
 	})
 
+	// Requests and instances reach the manager cache independently, so a request
+	// can be reconciled before the cache has caught up with its parent.
+	Context("When the manager cache lags behind the parent instance", func() {
+		DescribeTable("should decide on the instance as the API server has it",
+			func(instanceName string) {
+				ns := &corev1.Namespace{
+					ObjectMeta: metav1.ObjectMeta{GenerateName: "test-sc-lag-"},
+				}
+				Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+				instance := &openclawv1alpha1.OpenClawInstance{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      instanceName,
+						Namespace: ns.Name,
+					},
+					Spec: openclawv1alpha1.OpenClawInstanceSpec{
+						SelfConfigure: openclawv1alpha1.SelfConfigureSpec{
+							Enabled:        true,
+							AllowedActions: []openclawv1alpha1.SelfConfigAction{openclawv1alpha1.SelfConfigActionSkills},
+						},
+					},
+				}
+				Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+
+				sc := &openclawv1alpha1.OpenClawSelfConfig{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "early-req",
+						Namespace: ns.Name,
+					},
+					Spec: openclawv1alpha1.OpenClawSelfConfigSpec{
+						InstanceRef: instanceName,
+						AddSkills:   []string{"@anthropic/mcp-server-fetch"},
+					},
+				}
+				Expect(k8sClient.Create(ctx, sc)).To(Succeed())
+
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sc), sc)).To(Succeed())
+					g.Expect(sc.Status.Phase).NotTo(BeEmpty())
+				}, timeout, interval).Should(Succeed())
+				Expect(sc.Status.Phase).To(Equal(openclawv1alpha1.SelfConfigPhaseApplied), sc.Status.Message)
+
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
+				Expect(instance.Spec.Skills).To(ContainElement("@anthropic/mcp-server-fetch"))
+			},
+			Entry("the cache does not have the instance yet", uncachedInstancePrefix+"parent"),
+			Entry("the cache has the instance without its selfConfigure policy", staleInstancePrefix+"parent"),
+		)
+	})
+
 	Context("When instance does not exist", func() {
 		It("should fail with instance not found", func() {
 			ns := &corev1.Namespace{
@@ -212,6 +333,9 @@ var _ = Describe("OpenClawSelfConfig Controller", func() {
 				}
 				return fetched.Status.Phase
 			}, timeout, interval).Should(Equal(openclawv1alpha1.SelfConfigPhaseFailed))
+
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sc), sc)).To(Succeed())
+			Expect(sc.Status.Message).To(Equal(`instance "nonexistent" not found`))
 		})
 	})
 })

@@ -44,8 +44,11 @@ const (
 // OpenClawSelfConfigReconciler reconciles OpenClawSelfConfig objects
 type OpenClawSelfConfigReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
+	// APIReader reads from the API server and bypasses the manager cache. It is
+	// used for the parent instance, whose state decides a terminal phase.
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
+	Recorder  record.EventRecorder
 }
 
 //+kubebuilder:rbac:groups=openclaw.rocks,resources=openclawselfconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -85,9 +88,12 @@ func (r *OpenClawSelfConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, nil
 	}
 
-	// Fetch parent instance
+	// Fetch the parent instance from the API server, not from the manager cache.
+	// Every outcome below is terminal, and requests and instances are cached
+	// independently: right after the instance was created or its policy
+	// changed, the cache can still miss it or hold the previous policy.
 	instance := &openclawv1alpha1.OpenClawInstance{}
-	if err := r.Get(ctx, types.NamespacedName{Name: sc.Spec.InstanceRef, Namespace: sc.Namespace}, instance); err != nil {
+	if err := r.APIReader.Get(ctx, types.NamespacedName{Name: sc.Spec.InstanceRef, Namespace: sc.Namespace}, instance); err != nil {
 		if apierrors.IsNotFound(err) {
 			return r.setTerminalStatus(ctx, sc, openclawv1alpha1.SelfConfigPhaseFailed,
 				fmt.Sprintf("instance %q not found", sc.Spec.InstanceRef))

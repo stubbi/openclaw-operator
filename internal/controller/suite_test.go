@@ -99,10 +99,13 @@ var _ = BeforeSuite(func() {
 	}).SetupWithManager(mgr)
 	Expect(err).NotTo(HaveOccurred())
 
+	// Wired as in cmd/main.go, except that the cached client is a cache that
+	// lags behind for some instances (see laggingCacheClient).
 	err = (&OpenClawSelfConfigReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("openclawselfconfig-controller"),
+		Client:    laggingCacheClient{mgr.GetClient()},
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
+		Recorder:  mgr.GetEventRecorderFor("openclawselfconfig-controller"),
 	}).SetupWithManager(mgr)
 	Expect(err).NotTo(HaveOccurred())
 
