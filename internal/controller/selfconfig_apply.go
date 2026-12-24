@@ -18,9 +18,13 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 
 	openclawv1alpha1 "github.com/paperclipinc/openclaw-operator/api/v1alpha1"
@@ -52,6 +56,33 @@ var protectedEnvVars = map[string]bool{
 	"NODE_EXTRA_CA_CERTS":       true,
 	"NPM_CONFIG_CACHE":          true,
 	"NPM_CONFIG_IGNORE_SCRIPTS": true,
+}
+
+// etcdRequestTooLarge is etcd's answer to an object above its size limit. The
+// API server passes it on as a 500 without a reason.
+const etcdRequestTooLarge = "etcdserver: request is too large"
+
+// isRetryableApplyError reports whether an apply failed for a reason other than
+// its content. The API server answers a change that it rejects (schema or
+// admission policy) with a 4xx code, and the same change would be rejected
+// again. So would a change that makes the instance too large to store.
+// Everything else can go away on its own: server errors, throttling, timeouts,
+// conflicts, expired credentials of the operator, and requests that got no
+// answer at all.
+func isRetryableApplyError(err error) bool {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return true
+	}
+	if strings.Contains(status.Status().Message, etcdRequestTooLarge) {
+		return false
+	}
+	switch code := status.Status().Code; code {
+	case http.StatusUnauthorized, http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests:
+		return true
+	default:
+		return code < http.StatusBadRequest || code >= http.StatusInternalServerError
+	}
 }
 
 // determineActions inspects which action categories a SelfConfig request uses.

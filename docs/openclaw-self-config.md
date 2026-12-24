@@ -16,6 +16,7 @@ The `OpenClawSelfConfig` CRD lets a running agent request changes to its own `Op
    - Protected config keys (`gateway.*`) and env var names are rejected (otherwise: `Failed`)
 3. Operator applies changes to the parent instance spec
 4. Status transitions to `Applied` (success) or `Failed` (error)
+   - When the API server cannot take the change at that moment (server error, throttling, timeout, no answer), the request stays open without a phase and is retried with increasing delays, each time against the current instance and policy. An `ApplyRetry` event on the request has the error. A change that the API server rejects, or that makes the instance too large to store, ends as `Failed`.
 5. An owner reference is set to the parent instance for garbage collection
 6. Terminal requests are auto-deleted after 1 hour
 

@@ -18,7 +18,11 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -67,6 +71,44 @@ func (c laggingCacheClient) Get(ctx context.Context, key client.ObjectKey, obj c
 		instance.Spec.SelfConfigure = openclawv1alpha1.SelfConfigureSpec{}
 	}
 	return nil
+}
+
+// applyFault makes the applies to one instance fail until it is lifted.
+type applyFault struct {
+	// err is what the controller gets.
+	err error
+	// lands lets the apply reach the API server although the controller gets
+	// err, as when only the answer is lost.
+	lands    bool
+	attempts atomic.Int32
+	lifted   atomic.Bool
+}
+
+// applyFaults holds the *applyFault for an instance by its types.NamespacedName.
+var applyFaults sync.Map
+
+// faultyApplyClient fails the server-side applies to instances that have an
+// entry in applyFaults. Everything else goes to the wrapped client.
+type faultyApplyClient struct {
+	client.Client
+}
+
+func (c faultyApplyClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	v, ok := applyFaults.Load(client.ObjectKeyFromObject(obj))
+	if !ok || patch.Type() != types.ApplyPatchType {
+		return c.Client.Patch(ctx, obj, patch, opts...)
+	}
+	fault := v.(*applyFault)
+	if fault.lifted.Load() {
+		return c.Client.Patch(ctx, obj, patch, opts...)
+	}
+	if fault.lands {
+		if err := c.Client.Patch(ctx, obj, patch, opts...); err != nil {
+			return err
+		}
+	}
+	fault.attempts.Add(1)
+	return fault.err
 }
 
 // TestSelfConfigParentReadErrorIsNotTerminal covers a parent read that fails
@@ -301,6 +343,152 @@ var _ = Describe("OpenClawSelfConfig Controller", func() {
 			},
 			Entry("the cache does not have the instance yet", uncachedInstancePrefix+"parent"),
 			Entry("the cache has the instance without its selfConfigure policy", staleInstancePrefix+"parent"),
+		)
+	})
+
+	Context("When the API server does not take the change", func() {
+		const newSkill = "@anthropic/mcp-server-fetch"
+
+		type changeFunc = func(*openclawv1alpha1.OpenClawInstance, *openclawv1alpha1.OpenClawSelfConfig)
+
+		// startRequest creates an instance, its fault, and a request for it.
+		startRequest := func(fault *applyFault, change changeFunc) (*openclawv1alpha1.OpenClawInstance, *openclawv1alpha1.OpenClawSelfConfig) {
+			ns := &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "test-sc-apply-"},
+			}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+			instance := &openclawv1alpha1.OpenClawInstance{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "parent",
+					Namespace: ns.Name,
+				},
+				Spec: openclawv1alpha1.OpenClawInstanceSpec{
+					Skills: []string{"existing-skill"},
+					SelfConfigure: openclawv1alpha1.SelfConfigureSpec{
+						Enabled: true,
+						AllowedActions: []openclawv1alpha1.SelfConfigAction{
+							openclawv1alpha1.SelfConfigActionSkills,
+							openclawv1alpha1.SelfConfigActionEnvVars,
+							openclawv1alpha1.SelfConfigActionWorkspaceFiles,
+						},
+					},
+				},
+			}
+			sc := &openclawv1alpha1.OpenClawSelfConfig{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "req",
+					Namespace: ns.Name,
+				},
+				Spec: openclawv1alpha1.OpenClawSelfConfigSpec{
+					InstanceRef: instance.Name,
+					AddSkills:   []string{newSkill},
+					AddEnvVars:  []openclawv1alpha1.SelfConfigEnvVar{{Name: "MY_VAR", Value: "my-value"}},
+				},
+			}
+			if change != nil {
+				change(instance, sc)
+			}
+			if fault != nil {
+				key := client.ObjectKeyFromObject(instance)
+				applyFaults.Store(key, fault)
+				DeferCleanup(func() { applyFaults.Delete(key) })
+			}
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+			Expect(k8sClient.Create(ctx, sc)).To(Succeed())
+			return instance, sc
+		}
+
+		// expectOpen waits for the third attempt, so that at least two
+		// reconciles have finished, and checks that the request is still open.
+		expectOpen := func(fault *applyFault, sc *openclawv1alpha1.OpenClawSelfConfig) {
+			Eventually(fault.attempts.Load, timeout, 100*time.Millisecond).Should(BeNumerically(">=", 3), "the apply should be retried")
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sc), sc)).To(Succeed())
+			Expect(sc.Status.Phase).To(BeEmpty(), sc.Status.Message)
+			Expect(sc.Status.CompletionTime).To(BeNil())
+		}
+
+		waitForTerminal := func(sc *openclawv1alpha1.OpenClawSelfConfig) {
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sc), sc)).To(Succeed())
+				g.Expect(sc.Status.Phase).NotTo(BeEmpty())
+			}, timeout, interval).Should(Succeed())
+			Expect(sc.Status.CompletionTime).NotTo(BeNil())
+		}
+
+		DescribeTable("should keep the request open and apply the change once when the API server recovers",
+			func(err error, lands bool) {
+				fault := &applyFault{err: err, lands: lands}
+				instance, sc := startRequest(fault, nil)
+				expectOpen(fault, sc)
+
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
+				if lands {
+					Expect(instance.Spec.Skills).To(ConsistOf("existing-skill", newSkill))
+				} else {
+					Expect(instance.Spec.Skills).To(ConsistOf("existing-skill"))
+				}
+				generation := instance.Generation
+
+				fault.lifted.Store(true)
+				waitForTerminal(sc)
+				Expect(sc.Status.Phase).To(Equal(openclawv1alpha1.SelfConfigPhaseApplied), sc.Status.Message)
+				Expect(sc.Status.Message).To(Equal("changes applied successfully"))
+
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
+				Expect(instance.Spec.Skills).To(ConsistOf("existing-skill", newSkill))
+				Expect(instance.Spec.Env).To(ConsistOf(corev1.EnvVar{Name: "MY_VAR", Value: "my-value"}))
+				if lands {
+					Expect(instance.Generation).To(Equal(generation), "a repeated apply should not change the instance")
+				}
+			},
+			Entry("unavailable", apierrors.NewServiceUnavailable("try again"), false),
+			Entry("throttling", apierrors.NewTooManyRequests("slow down", 1), false),
+			Entry("no answer, not applied", fmt.Errorf("patch: %w", syscall.ECONNREFUSED), false),
+			Entry("timeout, but the change was applied", apierrors.NewTimeoutError("no answer in time", 0), true),
+		)
+
+		It("should check the policy again before a retry", func() {
+			fault := &applyFault{err: apierrors.NewServiceUnavailable("try again")}
+			instance, sc := startRequest(fault, nil)
+			expectOpen(fault, sc)
+
+			Eventually(func() error {
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance); err != nil {
+					return err
+				}
+				instance.Spec.SelfConfigure.Enabled = false
+				return k8sClient.Update(ctx, instance)
+			}, timeout, interval).Should(Succeed())
+			fault.lifted.Store(true)
+
+			waitForTerminal(sc)
+			Expect(sc.Status.Phase).To(Equal(openclawv1alpha1.SelfConfigPhaseDenied), sc.Status.Message)
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
+			Expect(instance.Spec.Skills).To(ConsistOf("existing-skill"))
+		})
+
+		DescribeTable("should fail a change that the API server rejects",
+			func(change changeFunc, message string) {
+				instance, sc := startRequest(nil, change)
+				waitForTerminal(sc)
+				Expect(sc.Status.Phase).To(Equal(openclawv1alpha1.SelfConfigPhaseFailed))
+				Expect(sc.Status.Message).To(And(HavePrefix("failed to apply changes: "), ContainSubstring(message)))
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
+				Expect(instance.Spec.Skills).NotTo(ContainElement(newSkill))
+			},
+			Entry("more skills than the CRD allows", func(instance *openclawv1alpha1.OpenClawInstance, _ *openclawv1alpha1.OpenClawSelfConfig) {
+				instance.Spec.Skills = nil
+				for i := range 20 {
+					instance.Spec.Skills = append(instance.Spec.Skills, fmt.Sprintf("skill-%d", i))
+				}
+			}, "spec.skills"),
+			// Each object fits into etcd (1.5 MiB by default), both files together do not.
+			Entry("an instance too large to store", func(instance *openclawv1alpha1.OpenClawInstance, sc *openclawv1alpha1.OpenClawSelfConfig) {
+				file := strings.Repeat("x", 900*1024)
+				instance.Spec.Workspace = &openclawv1alpha1.WorkspaceSpec{InitialFiles: map[string]string{"a.md": file}}
+				sc.Spec.AddWorkspaceFiles = map[string]string{"b.md": file}
+			}, etcdRequestTooLarge),
 		)
 	})
 

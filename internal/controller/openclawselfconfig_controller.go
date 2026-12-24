@@ -206,9 +206,16 @@ func (r *OpenClawSelfConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 	)
 
 	if applyErr != nil {
+		msg := fmt.Sprintf("failed to apply changes: %v", applyErr)
+		if isRetryableApplyError(applyErr) {
+			// Leave the request open and let the controller back off. The apply
+			// may have landed although the answer got lost; a retry is still safe,
+			// because it starts over from the parent as it is then.
+			r.Recorder.Event(sc, "Warning", "ApplyRetry", msg)
+			return ctrl.Result{}, fmt.Errorf("applying self-config changes: %w", applyErr)
+		}
 		logger.Error(applyErr, "failed to apply self-config changes via SSA")
-		return r.setTerminalStatus(ctx, sc, openclawv1alpha1.SelfConfigPhaseFailed,
-			fmt.Sprintf("failed to apply changes: %v", applyErr))
+		return r.setTerminalStatus(ctx, sc, openclawv1alpha1.SelfConfigPhaseFailed, msg)
 	}
 
 	// Set owner reference to parent instance (for GC on instance deletion)

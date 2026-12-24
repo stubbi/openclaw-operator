@@ -17,10 +17,14 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
@@ -610,5 +614,40 @@ func TestBuildApplySpec_ProtectedEnvVar(t *testing.T) {
 	_, err := buildApplySpec(instance, sc, actions)
 	if err == nil {
 		t.Error("expected error for protected env var")
+	}
+}
+
+func TestIsRetryableApplyError(t *testing.T) {
+	resource := openclawv1alpha1.GroupVersion.WithResource("openclawinstances").GroupResource()
+	kind := openclawv1alpha1.GroupVersion.WithKind("OpenClawInstance").GroupKind()
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"service unavailable", apierrors.NewServiceUnavailable("try again"), true},
+		{"too many requests", apierrors.NewTooManyRequests("slow down", 1), true},
+		{"gateway timeout", apierrors.NewTimeoutError("no answer in time", 0), true},
+		{"server timeout", apierrors.NewServerTimeout(resource, "patch", 1), true},
+		{"internal error", apierrors.NewInternalError(errors.New("failed calling webhook")), true},
+		{"server error without a reason", &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Message: "unexpected"}}, true},
+		{"conflict", apierrors.NewConflict(resource, "parent", errors.New("object was modified")), true},
+		{"unauthorized", apierrors.NewUnauthorized("token expired"), true},
+		{"wrapped service unavailable", fmt.Errorf("patch: %w", apierrors.NewServiceUnavailable("try again")), true},
+		{"no answer", errors.New("connection reset by peer"), true},
+		{"client deadline", context.DeadlineExceeded, true},
+		{"invalid", apierrors.NewInvalid(kind, "parent", nil), false},
+		{"bad request", apierrors.NewBadRequest("cannot decode"), false},
+		{"forbidden", apierrors.NewForbidden(resource, "parent", errors.New("denied by policy")), false},
+		{"not found", apierrors.NewNotFound(resource, "parent"), false},
+		{"too large to send", apierrors.NewRequestEntityTooLargeError("limit is 3145728"), false},
+		{"too large to store", &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Message: etcdRequestTooLarge}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRetryableApplyError(tc.err); got != tc.want {
+				t.Errorf("isRetryableApplyError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }
