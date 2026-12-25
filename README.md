@@ -993,7 +993,7 @@ spec:
     - "@anthropic/mcp-server-fetch"
 ```
 
-The operator validates the request, applies it to the parent `OpenClawInstance`, and sets the request's status to `Applied`, `Denied`, or `Failed`. Terminal requests are auto-deleted after 1 hour.
+The operator validates the request, applies it to the parent `OpenClawInstance`, and sets the request's status to `Applied`, `Denied`, or `Failed`. A request stays open and is retried while the API server cannot take the change, for example during an outage. Terminal requests are auto-deleted after 1 hour.
 
 #### GitOps Coexistence
 

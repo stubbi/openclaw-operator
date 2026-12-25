@@ -100,9 +100,10 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 
 	// Wired as in cmd/main.go, except that the cached client is a cache that
-	// lags behind for some instances (see laggingCacheClient).
+	// lags behind for some instances (see laggingCacheClient), and that applies
+	// to some instances fail (see faultyApplyClient).
 	err = (&OpenClawSelfConfigReconciler{
-		Client:    laggingCacheClient{mgr.GetClient()},
+		Client:    faultyApplyClient{laggingCacheClient{mgr.GetClient()}},
 		APIReader: mgr.GetAPIReader(),
 		Scheme:    mgr.GetScheme(),
 		Recorder:  mgr.GetEventRecorderFor("openclawselfconfig-controller"),
