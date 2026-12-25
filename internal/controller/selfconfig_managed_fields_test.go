@@ -37,15 +37,15 @@ func TestExtractOwnedSkills(t *testing.T) {
 		buildManagedFieldsEntry(SelfConfigFieldManager, `{
 			"f:spec": {
 				"f:skills": {
-					"v:mcp-server-fetch": {},
-					"v:mcp-server-puppeteer": {}
+					"v:\"mcp-server-fetch\"": {},
+					"v:\"mcp-server-puppeteer\"": {}
 				}
 			}
 		}`),
 		buildManagedFieldsEntry("kubectl-client-side-apply", `{
 			"f:spec": {
 				"f:skills": {
-					"v:bootstrap-skill": {}
+					"v:\"bootstrap-skill\"": {}
 				}
 			}
 		}`),
@@ -66,12 +66,57 @@ func TestExtractOwnedSkills(t *testing.T) {
 	}
 }
 
+func TestExtractOwnedSkills_QuotedAndEscapedNames(t *testing.T) {
+	quotedSkill := `skill"with\escape`
+	htmlSkill := `skill<a&b>`
+	controlSkill := "skill\twith\nline"
+	unicodeSkill := "skill-日本語"
+
+	managedFields := []metav1.ManagedFieldsEntry{
+		buildManagedFieldsEntry(SelfConfigFieldManager, `{
+			"f:spec": {
+				"f:skills": {
+					"v:\"@anthropic/mcp-server-fetch\"": {},
+					"v:\"skill\\\"with\\\\escape\"": {},
+					"v:\"skill\\u003ca\\u0026b\\u003e\"": {},
+					"v:\"skill\\twith\\nline\"": {},
+					"v:\"skill-日本語\"": {},
+					"v:unquoted-invalid": {},
+					"v:123": {}
+				}
+			}
+		}`),
+	}
+
+	owned := extractOwnedSkills(managedFields)
+	if owned == nil {
+		t.Fatal("expected non-nil owned skills")
+	}
+	for _, want := range []string{
+		"@anthropic/mcp-server-fetch",
+		quotedSkill,
+		htmlSkill,
+		controlSkill,
+		unicodeSkill,
+	} {
+		if !owned[want] {
+			t.Errorf("expected %q to be owned, got %v", want, owned)
+		}
+	}
+	if owned["unquoted-invalid"] {
+		t.Error("malformed unquoted set key should be ignored")
+	}
+	if owned["123"] {
+		t.Error("non-string set key should be ignored")
+	}
+}
+
 func TestExtractOwnedSkills_NoSelfConfigManager(t *testing.T) {
 	managedFields := []metav1.ManagedFieldsEntry{
 		buildManagedFieldsEntry("kubectl", `{
 			"f:spec": {
 				"f:skills": {
-					"v:some-skill": {}
+					"v:\"some-skill\"": {}
 				}
 			}
 		}`),
@@ -167,14 +212,14 @@ func TestFindSkillFieldManager(t *testing.T) {
 		buildManagedFieldsEntry(SelfConfigFieldManager, `{
 			"f:spec": {
 				"f:skills": {
-					"v:selfconfig-skill": {}
+					"v:\"selfconfig-skill\"": {}
 				}
 			}
 		}`),
 		buildManagedFieldsEntry("flux-system", `{
 			"f:spec": {
 				"f:skills": {
-					"v:gitops-skill": {}
+					"v:\"gitops-skill\"": {}
 				}
 			}
 		}`),
@@ -193,6 +238,36 @@ func TestFindSkillFieldManager(t *testing.T) {
 	manager = findSkillFieldManager(managedFields, "unknown-skill")
 	if manager != "" {
 		t.Errorf("expected empty, got %q", manager)
+	}
+}
+
+func TestFindSkillFieldManager_QuotedAndEscapedNames(t *testing.T) {
+	quotedSkill := `skill"with\escape`
+	htmlSkill := `skill<a&b>`
+	controlSkill := "skill\twith\nline"
+	unicodeSkill := "skill-日本語"
+
+	managedFields := []metav1.ManagedFieldsEntry{
+		buildManagedFieldsEntry("flux-system", `{
+			"f:spec": {
+				"f:skills": {
+					"v:\"skill\\\"with\\\\escape\"": {},
+					"v:\"skill\\u003ca\\u0026b\\u003e\"": {},
+					"v:\"skill\\twith\\nline\"": {},
+					"v:\"skill-日本語\"": {},
+					"v:unquoted-skill": {}
+				}
+			}
+		}`),
+	}
+
+	for _, skill := range []string{quotedSkill, htmlSkill, controlSkill, unicodeSkill} {
+		if got := findSkillFieldManager(managedFields, skill); got != "flux-system" {
+			t.Errorf("findSkillFieldManager(%q) = %q, want %q", skill, got, "flux-system")
+		}
+	}
+	if got := findSkillFieldManager(managedFields, "unquoted-skill"); got != "" {
+		t.Errorf("expected malformed unquoted key not to match, got %q", got)
 	}
 }
 
@@ -273,9 +348,9 @@ func TestFindFieldManagerByKey_SkipsUpdateEntries(t *testing.T) {
 		{
 			Manager:   "kubectl-edit",
 			Operation: metav1.ManagedFieldsOperationUpdate,
-			FieldsV1:  &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:skills":{"v:update-skill":{}}}}`)},
+			FieldsV1:  &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:skills":{"v:\"update-skill\"":{}}}}`)},
 		},
-		buildManagedFieldsEntry("flux-system", `{"f:spec":{"f:skills":{"v:apply-skill":{}}}}`),
+		buildManagedFieldsEntry("flux-system", `{"f:spec":{"f:skills":{"v:\"apply-skill\"":{}}}}`),
 	}
 
 	manager := findSkillFieldManager(managedFields, "update-skill")
@@ -303,6 +378,53 @@ func TestExtractNameFromMapKey(t *testing.T) {
 		got := extractNameFromMapKey(tt.key)
 		if got != tt.want {
 			t.Errorf("extractNameFromMapKey(%q) = %q, want %q", tt.key, got, tt.want)
+		}
+	}
+}
+
+func TestExtractValueFromSetKey(t *testing.T) {
+	tests := []struct {
+		key    string
+		want   string
+		wantOK bool
+	}{
+		{`v:"mcp-server-fetch"`, "mcp-server-fetch", true},
+		{`v:"@anthropic/mcp-server-fetch"`, "@anthropic/mcp-server-fetch", true},
+		{`v:"skill\"with\\escape"`, `skill"with\escape`, true},
+		{`v:"skill\u003ca\u0026b\u003e"`, `skill<a&b>`, true},
+		{`v:""`, "", true},
+		{`v:unquoted`, "", false},
+		{`v:123`, "", false},
+		{`f:skills`, "", false},
+	}
+
+	for _, tt := range tests {
+		got, ok := extractValueFromSetKey(tt.key)
+		if ok != tt.wantOK || got != tt.want {
+			t.Errorf("extractValueFromSetKey(%q) = (%q, %v), want (%q, %v)", tt.key, got, ok, tt.want, tt.wantOK)
+		}
+	}
+}
+
+func TestFormatSkillSetKey(t *testing.T) {
+	tests := []struct {
+		skill string
+		want  string
+	}{
+		{"mcp-server-fetch", `v:"mcp-server-fetch"`},
+		{"@anthropic/mcp-server-fetch", `v:"@anthropic/mcp-server-fetch"`},
+		{`skill"with\escape`, `v:"skill\"with\\escape"`},
+		{`skill<a&b>`, `v:"skill\u003ca\u0026b\u003e"`},
+	}
+
+	for _, tt := range tests {
+		got := formatSkillSetKey(tt.skill)
+		if got != tt.want {
+			t.Errorf("formatSkillSetKey(%q) = %q, want %q", tt.skill, got, tt.want)
+		}
+		decoded, ok := extractValueFromSetKey(got)
+		if !ok || decoded != tt.skill {
+			t.Errorf("round-trip extractValueFromSetKey(%q) = (%q, %v), want (%q, true)", got, decoded, ok, tt.skill)
 		}
 	}
 }
