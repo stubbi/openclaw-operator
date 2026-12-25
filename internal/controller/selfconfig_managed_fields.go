@@ -107,10 +107,15 @@ func extractOwnedSkills(managedFields []metav1.ManagedFieldsEntry) map[string]bo
 
 	result := make(map[string]bool)
 	for key := range skillsContainer {
-		// Set items use the format v:"skill-name"
-		if strings.HasPrefix(key, "v:") {
-			result[key[2:]] = true
+		// Set items use the format v:"skill-name" (the value is JSON-encoded).
+		if !strings.HasPrefix(key, "v:") {
+			continue
 		}
+		var skill string
+		if err := json.Unmarshal([]byte(key[2:]), &skill); err != nil {
+			continue
+		}
+		result[skill] = true
 	}
 	return result
 }
@@ -163,8 +168,14 @@ func extractOwnedWorkspaceFiles(managedFields []metav1.ManagedFieldsEntry) map[s
 }
 
 // findSkillFieldManager returns the field manager that owns a given skill.
+// The lookup key is built with JSON encoding to match the SSA set key format
+// v:"skill-name" that the API server writes into managedFields.
 func findSkillFieldManager(managedFields []metav1.ManagedFieldsEntry, skill string) string {
-	return findFieldManagerByKey(managedFields, "v:"+skill, "f:spec", "f:skills")
+	encoded, err := json.Marshal(skill)
+	if err != nil {
+		return ""
+	}
+	return findFieldManagerByKey(managedFields, "v:"+string(encoded), "f:spec", "f:skills")
 }
 
 // findEnvVarFieldManager returns the field manager that owns a given env var.

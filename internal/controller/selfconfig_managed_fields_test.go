@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"encoding/json"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,15 +38,15 @@ func TestExtractOwnedSkills(t *testing.T) {
 		buildManagedFieldsEntry(SelfConfigFieldManager, `{
 			"f:spec": {
 				"f:skills": {
-					"v:mcp-server-fetch": {},
-					"v:mcp-server-puppeteer": {}
+					"v:\"mcp-server-fetch\"": {},
+					"v:\"mcp-server-puppeteer\"": {}
 				}
 			}
 		}`),
 		buildManagedFieldsEntry("kubectl-client-side-apply", `{
 			"f:spec": {
 				"f:skills": {
-					"v:bootstrap-skill": {}
+					"v:\"bootstrap-skill\"": {}
 				}
 			}
 		}`),
@@ -71,7 +72,7 @@ func TestExtractOwnedSkills_NoSelfConfigManager(t *testing.T) {
 		buildManagedFieldsEntry("kubectl", `{
 			"f:spec": {
 				"f:skills": {
-					"v:some-skill": {}
+					"v:\"some-skill\"": {}
 				}
 			}
 		}`),
@@ -167,14 +168,14 @@ func TestFindSkillFieldManager(t *testing.T) {
 		buildManagedFieldsEntry(SelfConfigFieldManager, `{
 			"f:spec": {
 				"f:skills": {
-					"v:selfconfig-skill": {}
+					"v:\"selfconfig-skill\"": {}
 				}
 			}
 		}`),
 		buildManagedFieldsEntry("flux-system", `{
 			"f:spec": {
 				"f:skills": {
-					"v:gitops-skill": {}
+					"v:\"gitops-skill\"": {}
 				}
 			}
 		}`),
@@ -273,9 +274,9 @@ func TestFindFieldManagerByKey_SkipsUpdateEntries(t *testing.T) {
 		{
 			Manager:   "kubectl-edit",
 			Operation: metav1.ManagedFieldsOperationUpdate,
-			FieldsV1:  &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:skills":{"v:update-skill":{}}}}`)},
+			FieldsV1:  &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:skills":{"v:\"update-skill\"":{}}}}`)},
 		},
-		buildManagedFieldsEntry("flux-system", `{"f:spec":{"f:skills":{"v:apply-skill":{}}}}`),
+		buildManagedFieldsEntry("flux-system", `{"f:spec":{"f:skills":{"v:\"apply-skill\"":{}}}}`),
 	}
 
 	manager := findSkillFieldManager(managedFields, "update-skill")
@@ -286,6 +287,120 @@ func TestFindFieldManagerByKey_SkipsUpdateEntries(t *testing.T) {
 	manager = findSkillFieldManager(managedFields, "apply-skill")
 	if manager != "flux-system" {
 		t.Errorf("expected flux-system, got %q", manager)
+	}
+}
+
+// TestFindSkillFieldManager_QuotedSetKeys verifies skill ownership lookups against
+// managedFields in the shape the API server actually writes: SSA set keys for string
+// items are JSON-encoded, e.g. v:"skill-name".
+func TestFindSkillFieldManager_QuotedSetKeys(t *testing.T) {
+	// Realistic managedFields as returned by the API server for an instance that
+	// selfconfig applied skills to, plus a foreign Apply manager and a kubectl Update entry.
+	serverManagedFields := []metav1.ManagedFieldsEntry{
+		{
+			Manager:   "kubectl-edit",
+			Operation: metav1.ManagedFieldsOperationUpdate,
+			FieldsV1:  &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:skills":{"v:\"edited-by-hand\"":{}}}}`)},
+		},
+		{
+			Manager:   SelfConfigFieldManager,
+			Operation: metav1.ManagedFieldsOperationApply,
+			FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:skills":{` +
+				`"v:\"mcp-server-fetch\"":{},` +
+				`"v:\"mcp-server-puppeteer\"":{}` +
+				`}}}`)},
+		},
+		{
+			Manager:   "flux-system",
+			Operation: metav1.ManagedFieldsOperationApply,
+			FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:skills":{` +
+				`"v:\"gitops-skill\"":{}` +
+				`}}}`)},
+		},
+	}
+
+	t.Run("owned skill is found under selfconfig with quoted key", func(t *testing.T) {
+		if got := findSkillFieldManager(serverManagedFields, "mcp-server-fetch"); got != SelfConfigFieldManager {
+			t.Errorf("expected %s, got %q", SelfConfigFieldManager, got)
+		}
+	})
+
+	t.Run("owned skills extracted from quoted keys", func(t *testing.T) {
+		owned := extractOwnedSkills(serverManagedFields)
+		if !owned["mcp-server-fetch"] || !owned["mcp-server-puppeteer"] {
+			t.Errorf("expected selfconfig-owned skills, got %v", owned)
+		}
+		if owned["gitops-skill"] {
+			t.Error("gitops-skill is foreign-owned and must not be reported as owned by selfconfig")
+		}
+		if owned["edited-by-hand"] {
+			t.Error("Update-operation entries must not be reported as owned by selfconfig")
+		}
+	})
+
+	t.Run("foreign-owned skill reports its real manager", func(t *testing.T) {
+		if got := findSkillFieldManager(serverManagedFields, "gitops-skill"); got != "flux-system" {
+			t.Errorf("expected flux-system, got %q", got)
+		}
+	})
+
+	t.Run("successful removal leaves no owner and no conflict", func(t *testing.T) {
+		// After SSA removes a skill, its set key is gone from every Apply entry.
+		// A retry after a lost response sees exactly this state, and the lookup
+		// must not claim any manager owns the skill.
+		afterRemoval := []metav1.ManagedFieldsEntry{
+			{
+				Manager:   SelfConfigFieldManager,
+				Operation: metav1.ManagedFieldsOperationApply,
+				FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:skills":{` +
+					`"v:\"mcp-server-puppeteer\"":{}` +
+					`}}}`)},
+			},
+		}
+		if got := findSkillFieldManager(afterRemoval, "mcp-server-fetch"); got != "" {
+			t.Errorf("expected no owner for removed skill, got %q", got)
+		}
+		if owned := extractOwnedSkills(afterRemoval); owned["mcp-server-fetch"] {
+			t.Error("removed skill must not be reported as owned by selfconfig")
+		}
+	})
+
+	// Escaped names: the set key is the JSON encoding of the skill name, so the
+	// expected key below is what the API server writes for each name.
+	escapedTests := []struct {
+		name   string
+		skill  string
+		setKey string
+	}{
+		{"embedded double quote", `skill "quoted"`, `"skill \"quoted\""`},
+		{"embedded backslash", `back\slash`, `"back\\slash"`},
+		{"quote and backslash", `a\"b`, `"a\\\"b"`},
+		{"html-sensitive characters", `a<b>&c`, `"a\u003cb\u003e\u0026c"`},
+	}
+
+	for _, tt := range escapedTests {
+		t.Run("escaped name: "+tt.name, func(t *testing.T) {
+			fieldsJSON, err := json.Marshal(map[string]interface{}{
+				"f:spec": map[string]interface{}{
+					"f:skills": map[string]interface{}{
+						"v:" + tt.setKey: map[string]interface{}{},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal fields: %v", err)
+			}
+			mf := []metav1.ManagedFieldsEntry{
+				buildManagedFieldsEntry(SelfConfigFieldManager, string(fieldsJSON)),
+			}
+
+			if got := findSkillFieldManager(mf, tt.skill); got != SelfConfigFieldManager {
+				t.Errorf("findSkillFieldManager(%q) = %q, want %s", tt.skill, got, SelfConfigFieldManager)
+			}
+			if owned := extractOwnedSkills(mf); !owned[tt.skill] {
+				t.Errorf("extractOwnedSkills did not return %q: %v", tt.skill, owned)
+			}
+		})
 	}
 }
 
