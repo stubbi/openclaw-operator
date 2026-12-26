@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	openclawv1alpha1 "github.com/paperclipinc/openclaw-operator/api/v1alpha1"
 )
@@ -637,7 +638,14 @@ func TestIsRetryableApplyError(t *testing.T) {
 		{"wrapped service unavailable", fmt.Errorf("patch: %w", apierrors.NewServiceUnavailable("try again")), true},
 		{"no answer", errors.New("connection reset by peer"), true},
 		{"client deadline", context.DeadlineExceeded, true},
+		{"conflict, the parent was deleted", apierrors.NewConflict(resource, "parent", errors.New("uid mismatch")), true},
+		{"invalid UID, the parent was replaced", apierrors.NewInvalid(kind, "parent", field.ErrorList{
+			field.Invalid(field.NewPath("metadata", "uid"), "old", "field is immutable"),
+		}), true},
 		{"invalid", apierrors.NewInvalid(kind, "parent", nil), false},
+		{"invalid field", apierrors.NewInvalid(kind, "parent", field.ErrorList{
+			field.TooMany(field.NewPath("spec", "skills"), 21, 20),
+		}), false},
 		{"bad request", apierrors.NewBadRequest("cannot decode"), false},
 		{"forbidden", apierrors.NewForbidden(resource, "parent", errors.New("denied by policy")), false},
 		{"not found", apierrors.NewNotFound(resource, "parent"), false},

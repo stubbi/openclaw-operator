@@ -26,6 +26,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 
 	openclawv1alpha1 "github.com/paperclipinc/openclaw-operator/api/v1alpha1"
 )
@@ -62,6 +64,19 @@ var protectedEnvVars = map[string]bool{
 // API server passes it on as a 500 without a reason.
 const etcdRequestTooLarge = "etcdserver: request is too large"
 
+// boundParentUID returns the UID of the instance that the request was bound to
+// by an earlier attempt, or an empty UID if there was none.
+func boundParentUID(sc *openclawv1alpha1.OpenClawSelfConfig) types.UID {
+	for _, ref := range sc.OwnerReferences {
+		gv, err := schema.ParseGroupVersion(ref.APIVersion)
+		if err == nil && gv.Group == openclawv1alpha1.GroupVersion.Group &&
+			ref.Kind == "OpenClawInstance" && ref.Name == sc.Spec.InstanceRef {
+			return ref.UID
+		}
+	}
+	return ""
+}
+
 // isRetryableApplyError reports whether an apply failed for a reason other than
 // its content. The API server answers a change that it rejects (schema or
 // admission policy) with a 4xx code, and the same change would be rejected
@@ -69,6 +84,10 @@ const etcdRequestTooLarge = "etcdserver: request is too large"
 // Everything else can go away on its own: server errors, throttling, timeouts,
 // conflicts, expired credentials of the operator, and requests that got no
 // answer at all.
+//
+// An apply to a parent that is gone counts as retryable as well: a conflict if
+// nothing has its name, an invalid metadata.uid if a replacement has it. The
+// next attempt reads the parent again and ends the request with that reason.
 func isRetryableApplyError(err error) bool {
 	var status apierrors.APIStatus
 	if !errors.As(err, &status) {
@@ -76,6 +95,13 @@ func isRetryableApplyError(err error) bool {
 	}
 	if strings.Contains(status.Status().Message, etcdRequestTooLarge) {
 		return false
+	}
+	if details := status.Status().Details; details != nil {
+		for _, cause := range details.Causes {
+			if cause.Field == "metadata.uid" {
+				return true
+			}
+		}
 	}
 	switch code := status.Status().Code; code {
 	case http.StatusUnauthorized, http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests:

@@ -75,15 +75,20 @@ func (c laggingCacheClient) Get(ctx context.Context, key client.ObjectKey, obj c
 	return nil
 }
 
-// applyFault makes the applies to one instance fail until it is lifted.
+// applyFault makes the applies to one instance fail until it is lifted, or
+// changes something right before the first one.
 type applyFault struct {
-	// err is what the controller gets.
+	// err is what the controller gets. Without it, applies are passed on.
 	err error
 	// lands lets the apply reach the API server although the controller gets
 	// err, as when only the answer is lost.
-	lands    bool
-	attempts atomic.Int32
-	lifted   atomic.Bool
+	lands bool
+	// before runs once, between the controller's read of the instance and its
+	// first apply.
+	before     func(client.ObjectKey)
+	beforeOnce sync.Once
+	attempts   atomic.Int32
+	lifted     atomic.Bool
 }
 
 // applyFaults holds the *applyFault for an instance by its types.NamespacedName.
@@ -96,12 +101,16 @@ type faultyApplyClient struct {
 }
 
 func (c faultyApplyClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-	v, ok := applyFaults.Load(client.ObjectKeyFromObject(obj))
+	key := client.ObjectKeyFromObject(obj)
+	v, ok := applyFaults.Load(key)
 	if !ok || patch.Type() != types.ApplyPatchType {
 		return c.Client.Patch(ctx, obj, patch, opts...)
 	}
 	fault := v.(*applyFault)
-	if fault.lifted.Load() {
+	if fault.before != nil {
+		fault.beforeOnce.Do(func() { fault.before(key) })
+	}
+	if fault.err == nil || fault.lifted.Load() {
 		return c.Client.Patch(ctx, obj, patch, opts...)
 	}
 	if fault.lands {
@@ -811,6 +820,9 @@ var _ = Describe("OpenClawSelfConfig Controller", func() {
 				instance, sc := startRequest(fault, nil)
 				expectOpen(fault, sc)
 
+				parentUID := instance.UID
+				Expect(boundParentUID(sc)).To(Equal(parentUID), "the request should be bound to its parent before the apply")
+
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
 				if lands {
 					Expect(instance.Spec.Skills).To(ConsistOf("existing-skill", newSkill))
@@ -827,6 +839,9 @@ var _ = Describe("OpenClawSelfConfig Controller", func() {
 				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
 				Expect(instance.Spec.Skills).To(ConsistOf("existing-skill", newSkill))
 				Expect(instance.Spec.Env).To(ConsistOf(corev1.EnvVar{Name: "MY_VAR", Value: "my-value"}))
+				Expect(instance.UID).To(Equal(parentUID))
+				Expect(sc.OwnerReferences).To(HaveLen(1))
+				Expect(boundParentUID(sc)).To(Equal(parentUID))
 				if lands {
 					Expect(instance.Generation).To(Equal(generation), "a repeated apply should not change the instance")
 				}
@@ -856,6 +871,56 @@ var _ = Describe("OpenClawSelfConfig Controller", func() {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
 			Expect(instance.Spec.Skills).To(ConsistOf("existing-skill"))
 		})
+
+		DescribeTable("should fail the request when its parent is gone, and leave the name alone",
+			func(replaced bool, applyErr error) {
+				fault := &applyFault{err: applyErr}
+				fault.before = func(key client.ObjectKey) {
+					defer GinkgoRecover()
+					parent := &openclawv1alpha1.OpenClawInstance{}
+					Expect(k8sClient.Get(ctx, key, parent)).To(Succeed())
+					Expect(k8sClient.Delete(ctx, parent)).To(Succeed())
+					Eventually(func() bool {
+						return apierrors.IsNotFound(k8sClient.Get(ctx, key, &openclawv1alpha1.OpenClawInstance{}))
+					}, timeout, 100*time.Millisecond).Should(BeTrue(), "the parent should be deleted")
+					if replaced {
+						Expect(k8sClient.Create(ctx, &openclawv1alpha1.OpenClawInstance{
+							ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+							Spec:       parent.Spec,
+						})).To(Succeed())
+					}
+				}
+				instance, sc := startRequest(fault, func(instance *openclawv1alpha1.OpenClawInstance, _ *openclawv1alpha1.OpenClawSelfConfig) {
+					instance.Annotations = map[string]string{AnnotationSkipBackup: "true"}
+				})
+				if applyErr != nil {
+					Eventually(fault.attempts.Load, timeout, 10*time.Millisecond).Should(BeNumerically(">=", 1))
+					fault.lifted.Store(true)
+				}
+
+				waitForTerminal(sc)
+				Expect(sc.Status.Phase).To(Equal(openclawv1alpha1.SelfConfigPhaseFailed), sc.Status.Message)
+				current := &openclawv1alpha1.OpenClawInstance{}
+				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), current)
+				if !replaced {
+					Expect(sc.Status.Message).To(Equal(`instance "parent" not found`))
+					Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the apply should not create the instance again")
+					return
+				}
+				Expect(sc.Status.Message).To(Equal(`instance "parent" was replaced while the request was open`))
+				Expect(err).NotTo(HaveOccurred())
+				Expect(current.UID).NotTo(Equal(instance.UID))
+				Expect(current.Spec.Skills).To(ConsistOf("existing-skill"))
+				Expect(current.Spec.Env).To(BeEmpty())
+				for _, entry := range current.ManagedFields {
+					Expect(entry.Manager).NotTo(Equal(SelfConfigFieldManager))
+				}
+			},
+			Entry("deleted before the apply", false, nil),
+			Entry("replaced before the apply", true, nil),
+			Entry("deleted before a retry", false, apierrors.NewServiceUnavailable("try again")),
+			Entry("replaced before a retry", true, apierrors.NewServiceUnavailable("try again")),
+		)
 
 		DescribeTable("should fail a change that the API server rejects",
 			func(change changeFunc, message string) {
