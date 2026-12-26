@@ -194,6 +194,8 @@ jobs:
       - name: Verify conformance configuration guard without a cluster
         run: bash hack/test-conformance-guard.sh
 
+      - uses: azure/setup-helm@v4
+
       - name: Run tests
         run: make test
 

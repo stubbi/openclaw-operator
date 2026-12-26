@@ -1037,7 +1037,17 @@ Kubernetes applies `fsGroup` to the root of a volume but never changes its owner
 
 The operator therefore runs an `init-data-owner` init container first on every pod start. It runs as root with every capability dropped except `CHOWN`, changes the owner of the volume root to the gateway's effective UID and the pod's `runAsGroup` when it differs, and exits without touching anything when ownership is already correct. The effective UID uses `security.containerSecurityContext.runAsUser` when set, otherwise the pod UID. Operator-managed init containers that write to the data volume use the same UID override, so they can access the directory after the gateway tightens its permissions. The ownership helper does not modify existing children; changing the runtime UID of an existing installation may require an out-of-band migration of those files. User-defined init containers retain their configured identities.
 
-If your cluster forbids root init containers (for example the `restricted` Pod Security Standard), disable it and fix ownership out of band once per PVC:
+Namespaces that enforce the `restricted` Pod Security Standard (`pod-security.kubernetes.io/enforce: restricted`) reject root init containers at admission. The operator detects that label and leaves `init-data-owner` out there automatically, so upgrading the operator never blocks pods in a restricted namespace. In those namespaces fix ownership out of band once per PVC (for example with a one-off Job in a namespace that permits it, or through your storage provisioner) before moving to OpenClaw 2026.9 or later.
+
+To detect the label the operator needs `get` on `namespaces` (granted by the Helm chart, the OLM bundle, and `config/rbac`). If it cannot read the instance's Namespace, it does not guess: reconciliation fails with a `ReconcileFailed` event naming the missing permission and is retried, without changing the existing StatefulSet. Setting `spec.storage.fixOwnership` explicitly skips the lookup.
+
+`spec.storage.fixOwnership` overrides the automatic behavior:
+
+| Value | Behavior |
+|-------|----------|
+| unset (default) | Run `init-data-owner`, except in namespaces that enforce the `restricted` Pod Security Standard |
+| `true` | Always run it (use when the namespace is exempted from Pod Security Admission some other way) |
+| `false` | Never run it (use when another admission policy forbids root init containers) |
 
 ```yaml
 spec:
@@ -1062,9 +1072,9 @@ The operator then leaves `fsGroup` and `fsGroupChangePolicy` unset on the instan
 
 Storage assumptions:
 
-- The volume root must be owned by the gateway UID, by `init-data-owner` (the default) or by you when `storage.fixOwnership` is `false` (for example in a namespace that enforces the `restricted` Pod Security Standard). The admission webhook warns about that combination.
+- The volume root must be owned by the gateway UID, by `init-data-owner` (the default) or by you when it does not run: `storage.fixOwnership` is `false`, or it is unset and the namespace enforces the `restricted` Pod Security Standard. The admission webhook warns when it is `false`; it does not read the namespace, so it cannot warn about the second case.
 - Every container that reads or writes the data volume must run as the gateway UID. User-defined init containers and sidecars that relied on the shared `fsGroup` for access need a matching `runAsUser`.
-- `fsGroup` is a pod-wide setting, so the other volumes of the pod lose it as well. A persistent Chromium profile (`chromium.persistence.enabled`) is written by the Chromium UID `65534`, not the gateway UID: the `init-chromium-data-owner` init container hands the root of that volume to `65534` and the pod GID before Chromium starts, without walking its contents. It follows `storage.fixOwnership`; with `false`, the volume root must already be owned that way, and the admission webhook warns. Volumes you add through `extraVolumes` or `sidecarVolumes` must already be writable by the containers that use them.
+- `fsGroup` is a pod-wide setting, so the other volumes of the pod lose it as well. A persistent Chromium profile (`chromium.persistence.enabled`) is written by the Chromium UID `65534`, not the gateway UID: the `init-chromium-data-owner` init container hands the root of that volume to `65534` and the pod GID before Chromium starts, without walking its contents. It runs under the same conditions as `init-data-owner`; when it does not run, the volume root must already be owned that way. The admission webhook warns when `storage.fixOwnership` is `false`. Volumes you add through `extraVolumes` or `sidecarVolumes` must already be writable by the containers that use them.
 - Volumes the kubelet never re-owns (`hostPath`, and CSI drivers whose `CSIDriver` sets `fsGroupPolicy: None`) behave the same with or without the option.
 - A `ReadWriteMany` volume shared by pods with different UIDs still needs a common group; keep the default there.
 

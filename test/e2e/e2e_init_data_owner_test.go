@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	openclawv1alpha1 "github.com/paperclipinc/openclaw-operator/api/v1alpha1"
 	"github.com/paperclipinc/openclaw-operator/internal/resources"
@@ -150,6 +151,53 @@ var _ = Describe("Data volume ownership init container (#607)", func() {
 			}, 60*time.Second, 2*time.Second).Should(Succeed())
 
 			for _, c := range sts.Spec.Template.Spec.InitContainers {
+				Expect(c.Name).NotTo(Equal(resources.DataOwnerInitContainerName))
+			}
+		})
+
+		It("Should get its pod admitted by default in a namespace enforcing restricted", func() {
+			if os.Getenv("E2E_SKIP_RESOURCE_VALIDATION") == "true" {
+				Skip("Skipping resource validation in minimal mode")
+			}
+
+			ns := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: namespace}, ns)).To(Succeed())
+			patch := client.MergeFrom(ns.DeepCopy())
+			metav1.SetMetaDataLabel(&ns.ObjectMeta, resources.PodSecurityEnforceLabel, "restricted")
+			Expect(k8sClient.Patch(ctx, ns, patch)).To(Succeed())
+
+			instance := &openclawv1alpha1.OpenClawInstance{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "init-data-owner-restricted",
+					Namespace: namespace,
+					Annotations: map[string]string{
+						"openclaw.rocks/skip-backup": "true",
+					},
+				},
+				Spec: openclawv1alpha1.OpenClawInstanceSpec{
+					Image: openclawv1alpha1.ImageSpec{
+						Repository: "ghcr.io/openclaw/openclaw",
+						Tag:        "latest",
+					},
+					Storage: openclawv1alpha1.StorageSpec{
+						Persistence: openclawv1alpha1.PersistenceSpec{
+							Size: "1Gi",
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, instance)).Should(Succeed())
+
+			// Pod Security Admission rejects a root init container, so the pod
+			// can only exist when the operator left init-data-owner out.
+			pod := &corev1.Pod{}
+			Eventually(func() error {
+				return k8sClient.Get(ctx, types.NamespacedName{
+					Name:      resources.StatefulSetName(instance) + "-0",
+					Namespace: namespace,
+				}, pod)
+			}, 60*time.Second, 2*time.Second).Should(Succeed())
+			for _, c := range pod.Spec.InitContainers {
 				Expect(c.Name).NotTo(Equal(resources.DataOwnerInitContainerName))
 			}
 		})

@@ -786,10 +786,16 @@ type StorageSpec struct {
 	// exits immediately when ownership is already correct. With
 	// security.podSecurityContext.omitFSGroup and a persistent Chromium profile,
 	// it also runs init-chromium-data-owner, which does the same for the root of
-	// the Chromium profile volume (UID 65534 and the pod GID). Set to false on
-	// clusters that forbid root init containers (e.g. the "restricted" Pod
-	// Security Standard) and fix ownership out of band instead.
-	// +kubebuilder:default=true
+	// the Chromium profile volume (UID 65534 and the pod GID).
+	//
+	// When unset, the init containers run unless the instance's namespace
+	// enforces the "restricted" Pod Security Standard
+	// (pod-security.kubernetes.io/enforce=restricted), which would reject a
+	// root init container at admission. In such namespaces fix ownership out
+	// of band instead. Set to true to always run them, or false to never run
+	// them.
+	// Resolving the unset default requires the operator to read the Namespace;
+	// if that read fails, reconciliation is retried without changing workloads.
 	// +optional
 	FixOwnership *bool `json:"fixOwnership,omitempty"`
 }
