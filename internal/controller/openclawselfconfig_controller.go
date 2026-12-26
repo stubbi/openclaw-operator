@@ -102,6 +102,13 @@ func (r *OpenClawSelfConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, err
 	}
 
+	// A request belongs to the instance that an earlier attempt bound it to,
+	// not to whichever instance has that name now.
+	if uid := boundParentUID(sc); uid != "" && uid != instance.UID {
+		return r.setTerminalStatus(ctx, sc, openclawv1alpha1.SelfConfigPhaseFailed,
+			fmt.Sprintf("instance %q was replaced while the request was open", sc.Spec.InstanceRef))
+	}
+
 	// Validate self-configure is enabled
 	if !instance.Spec.SelfConfigure.Enabled {
 		return r.setTerminalStatus(ctx, sc, openclawv1alpha1.SelfConfigPhaseDenied,
@@ -131,6 +138,19 @@ func (r *OpenClawSelfConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 			fmt.Sprintf("failed to build apply spec: %v", err))
 	}
 
+	// Bind the request to this parent before the first apply. The owner
+	// reference has the parent's UID, so a retry can tell a replacement with the
+	// same name from the instance whose policy was checked here. It also lets the
+	// garbage collector remove the request together with the instance.
+	if boundParentUID(sc) == "" {
+		if err = controllerutil.SetOwnerReference(instance, sc, r.Scheme); err != nil {
+			return ctrl.Result{}, fmt.Errorf("setting the owner reference: %w", err)
+		}
+		if err = r.Update(ctx, sc); err != nil { // reconcile-guard:allow
+			return ctrl.Result{}, fmt.Errorf("binding the request to its instance: %w", err)
+		}
+	}
+
 	// Apply changes using Server-Side Apply with dedicated field manager.
 	// Use unstructured to preserve empty slices/maps in the JSON payload,
 	// which typed objects with omitempty would drop. This ensures the field
@@ -143,6 +163,9 @@ func (r *OpenClawSelfConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      instance.Name,
 			Namespace: instance.Namespace,
+			// Without the UID, an apply creates an instance that was deleted
+			// since the read, and changes one that has replaced it.
+			UID: instance.UID,
 		},
 		Spec: *applySpec,
 	}
@@ -190,16 +213,6 @@ func (r *OpenClawSelfConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 			for _, msg := range warnings {
 				r.Recorder.Event(instance, "Warning", "SelfConfigSkippedRemoval", msg)
 			}
-		}
-	}
-
-	// Set owner reference to parent instance (for GC on instance deletion)
-	if err := controllerutil.SetOwnerReference(instance, sc, r.Scheme); err != nil {
-		logger.Error(err, "failed to set owner reference")
-		// Non-fatal - continue to mark as applied
-	} else {
-		if err := r.Update(ctx, sc); err != nil { // reconcile-guard:allow
-			logger.Error(err, "failed to update owner reference")
 		}
 	}
 
