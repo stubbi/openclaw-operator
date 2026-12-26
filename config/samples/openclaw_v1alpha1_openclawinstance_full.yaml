@@ -107,7 +107,10 @@ spec:
 
   # Storage configuration
   storage:
-    fixOwnership: true  # default; chown the data volume root to runAsUser:runAsGroup (init-data-owner)
+    # Chown the data volume root to the gateway UID and pod GID (init-data-owner).
+    # Unset (default): yes, except in namespaces that enforce the restricted Pod
+    # Security Standard. true: always. false: never.
+    fixOwnership: true
     persistence:
       enabled: true
       storageClass: premium-rwo

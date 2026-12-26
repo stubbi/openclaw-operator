@@ -27,6 +27,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -61,7 +62,7 @@ var _ = Describe("init-data-owner and Pod Security Standards", func() {
 
 	// initContainerNames creates an instance and returns the init container
 	// names of the StatefulSet the operator renders for it.
-	initContainerNames := func(namespace string, fixOwnership *bool) []string {
+	initContainerNames := func(namespace string, fixOwnership *bool, mutate ...func(*openclawv1alpha1.OpenClawInstance)) []string {
 		instance := &openclawv1alpha1.OpenClawInstance{
 			ObjectMeta: metav1.ObjectMeta{Name: "data-owner", Namespace: namespace},
 			Spec: openclawv1alpha1.OpenClawInstanceSpec{
@@ -70,6 +71,9 @@ var _ = Describe("init-data-owner and Pod Security Standards", func() {
 		}
 		instance.Spec.Config.Raw = &openclawv1alpha1.RawConfig{
 			RawExtension: runtime.RawExtension{Raw: []byte(`{}`)},
+		}
+		for _, m := range mutate {
+			m(instance)
 		}
 		Expect(k8sClient.Create(ctx, instance)).To(Succeed())
 
@@ -88,6 +92,23 @@ var _ = Describe("init-data-owner and Pod Security Standards", func() {
 		return names
 	}
 
+	// admitPod asks the API server, which runs Pod Security Admission, whether
+	// it accepts a pod from the template of the instance's StatefulSet.
+	admitPod := func(namespace string) error {
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "data-owner", Namespace: namespace}, sts)).To(Succeed())
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "admission-probe",
+				Namespace:   namespace,
+				Labels:      sts.Spec.Template.Labels,
+				Annotations: sts.Spec.Template.Annotations,
+			},
+			Spec: sts.Spec.Template.Spec,
+		}
+		return k8sClient.Create(ctx, pod, client.DryRunAll)
+	}
+
 	It("runs init-data-owner by default in a namespace without Pod Security enforcement", func() {
 		names := initContainerNames(newNamespace(""), nil)
 		Expect(names).To(ContainElement(resources.DataOwnerInitContainerName))
@@ -101,13 +122,38 @@ var _ = Describe("init-data-owner and Pod Security Standards", func() {
 	})
 
 	It("leaves init-data-owner out by default in a namespace enforcing restricted", func() {
-		Expect(initContainerNames(newNamespace("restricted"), nil)).
+		namespace := newNamespace("restricted")
+		Expect(initContainerNames(namespace, nil)).
 			NotTo(ContainElement(resources.DataOwnerInitContainerName))
+		Expect(admitPod(namespace)).To(Succeed(), "Pod Security Admission must accept the default pod")
 	})
 
 	It("honors an explicit fixOwnership=true in a namespace enforcing restricted", func() {
-		Expect(initContainerNames(newNamespace("restricted"), resources.Ptr(true))).
+		namespace := newNamespace("restricted")
+		Expect(initContainerNames(namespace, resources.Ptr(true))).
 			To(ContainElement(resources.DataOwnerInitContainerName))
+		err := admitPod(namespace)
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "got: %v", err)
+		Expect(err.Error()).To(ContainSubstring("violates PodSecurity"))
+	})
+
+	It("applies the same default to the Chromium profile volume", func() {
+		omitFSGroupWithChromiumProfile := func(instance *openclawv1alpha1.OpenClawInstance) {
+			instance.Spec.Security.PodSecurityContext = &openclawv1alpha1.PodSecurityContextSpec{
+				OmitFSGroup: resources.Ptr(true),
+			}
+			instance.Spec.Chromium.Enabled = true
+			instance.Spec.Chromium.Persistence.Enabled = true
+		}
+
+		Expect(initContainerNames(newNamespace(""), nil, omitFSGroupWithChromiumProfile)).
+			To(ContainElements(resources.DataOwnerInitContainerName, resources.ChromiumDataOwnerInitContainerName))
+
+		namespace := newNamespace("restricted")
+		names := initContainerNames(namespace, nil, omitFSGroupWithChromiumProfile)
+		Expect(names).NotTo(ContainElement(resources.DataOwnerInitContainerName))
+		Expect(names).NotTo(ContainElement(resources.ChromiumDataOwnerInitContainerName))
+		Expect(admitPod(namespace)).To(Succeed(), "Pod Security Admission must accept the default pod")
 	})
 
 	It("honors an explicit fixOwnership=false in an unrestricted namespace", func() {
