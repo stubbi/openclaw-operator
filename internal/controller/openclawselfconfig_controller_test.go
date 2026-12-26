@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -141,6 +143,393 @@ func TestSelfConfigParentReadErrorIsNotTerminal(t *testing.T) {
 	if got.Status.Phase != "" || got.Status.CompletionTime != nil {
 		t.Errorf("status = %+v, want no phase and no completion time", got.Status)
 	}
+}
+
+func writeInstanceIntoUnstructured(t *testing.T, dst *unstructured.Unstructured, src *openclawv1alpha1.OpenClawInstance) {
+	t.Helper()
+	raw, err := json.Marshal(src)
+	if err != nil {
+		t.Fatalf("marshal instance: %v", err)
+	}
+	var obj map[string]interface{}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("unmarshal unstructured: %v", err)
+	}
+	dst.Object = obj
+}
+
+func drainRecorderEvents(rec *record.FakeRecorder) []string {
+	var events []string
+	for {
+		select {
+		case ev := <-rec.Events:
+			events = append(events, ev)
+		default:
+			return events
+		}
+	}
+}
+
+func TestSelfConfigRemovalDiagnostics(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := openclawv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	const quotedOwnedSkill = `skill"with\escape`
+	const quotedForeignSkill = `foreign"skill\escape`
+
+	newParent := func(skills []string, managedFields []metav1.ManagedFieldsEntry) *openclawv1alpha1.OpenClawInstance {
+		return &openclawv1alpha1.OpenClawInstance{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: openclawv1alpha1.GroupVersion.String(),
+				Kind:       "OpenClawInstance",
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:          "parent",
+				Namespace:     "default",
+				UID:           types.UID("parent-uid-1"),
+				ManagedFields: managedFields,
+			},
+			Spec: openclawv1alpha1.OpenClawInstanceSpec{
+				Skills: skills,
+				SelfConfigure: openclawv1alpha1.SelfConfigureSpec{
+					Enabled: true,
+					AllowedActions: []openclawv1alpha1.SelfConfigAction{
+						openclawv1alpha1.SelfConfigActionSkills,
+						openclawv1alpha1.SelfConfigActionEnvVars,
+						openclawv1alpha1.SelfConfigActionWorkspaceFiles,
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("owned skills including quoted and escaped remove without warnings", func(t *testing.T) {
+		before := newParent(
+			[]string{"@anthropic/mcp-server-fetch", quotedOwnedSkill},
+			[]metav1.ManagedFieldsEntry{
+				buildManagedFieldsEntry(SelfConfigFieldManager, `{
+					"f:spec": {
+						"f:skills": {
+							"v:\"@anthropic/mcp-server-fetch\"": {},
+							"v:\"skill\\\"with\\\\escape\"": {}
+						}
+					}
+				}`),
+			},
+		)
+		after := before.DeepCopy()
+		after.Spec.Skills = nil
+		after.ManagedFields = nil
+
+		sc := &openclawv1alpha1.OpenClawSelfConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "rm-owned", Namespace: "default"},
+			Spec: openclawv1alpha1.OpenClawSelfConfigSpec{
+				InstanceRef:  "parent",
+				RemoveSkills: []string{"@anthropic/mcp-server-fetch", quotedOwnedSkill},
+			},
+		}
+
+		base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(before, sc).WithStatusSubresource(sc).Build()
+		c := interceptor.NewClient(base, interceptor.Funcs{
+			Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+				writeInstanceIntoUnstructured(t, obj.(*unstructured.Unstructured), after)
+				return nil
+			},
+		})
+		rec := record.NewFakeRecorder(16)
+		r := &OpenClawSelfConfigReconciler{Client: c, APIReader: base, Scheme: scheme, Recorder: rec}
+
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sc)}); err != nil {
+			t.Fatalf("Reconcile error: %v", err)
+		}
+
+		got := &openclawv1alpha1.OpenClawSelfConfig{}
+		if err := base.Get(context.Background(), client.ObjectKeyFromObject(sc), got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != openclawv1alpha1.SelfConfigPhaseApplied {
+			t.Fatalf("phase = %q, want %q", got.Status.Phase, openclawv1alpha1.SelfConfigPhaseApplied)
+		}
+		if got.Status.Message != "changes applied successfully" {
+			t.Errorf("message = %q, want %q", got.Status.Message, "changes applied successfully")
+		}
+		for _, ev := range drainRecorderEvents(rec) {
+			if strings.Contains(ev, "SelfConfigSkippedRemoval") {
+				t.Errorf("unexpected skipped-removal warning event: %s", ev)
+			}
+		}
+	})
+
+	t.Run("foreign-owned skills report foreign field manager", func(t *testing.T) {
+		before := newParent(
+			[]string{"gitops-skill", quotedForeignSkill},
+			[]metav1.ManagedFieldsEntry{
+				buildManagedFieldsEntry("flux-system", `{
+					"f:spec": {
+						"f:skills": {
+							"v:\"gitops-skill\"": {},
+							"v:\"foreign\\\"skill\\\\escape\"": {}
+						}
+					}
+				}`),
+			},
+		)
+		after := before.DeepCopy()
+
+		sc := &openclawv1alpha1.OpenClawSelfConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "rm-foreign", Namespace: "default"},
+			Spec: openclawv1alpha1.OpenClawSelfConfigSpec{
+				InstanceRef:  "parent",
+				RemoveSkills: []string{"gitops-skill", quotedForeignSkill},
+			},
+		}
+
+		base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(before, sc).WithStatusSubresource(sc).Build()
+		c := interceptor.NewClient(base, interceptor.Funcs{
+			Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+				writeInstanceIntoUnstructured(t, obj.(*unstructured.Unstructured), after)
+				return nil
+			},
+		})
+		rec := record.NewFakeRecorder(16)
+		r := &OpenClawSelfConfigReconciler{Client: c, APIReader: base, Scheme: scheme, Recorder: rec}
+
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sc)}); err != nil {
+			t.Fatalf("Reconcile error: %v", err)
+		}
+
+		got := &openclawv1alpha1.OpenClawSelfConfig{}
+		if err := base.Get(context.Background(), client.ObjectKeyFromObject(sc), got); err != nil {
+			t.Fatal(err)
+		}
+		want1 := `cannot remove skill "gitops-skill": managed by field manager "flux-system"`
+		want2 := fmt.Sprintf(`cannot remove skill %q: managed by field manager "flux-system"`, quotedForeignSkill)
+		wantMsg := "changes applied with warnings: " + want1 + "; " + want2
+		if got.Status.Message != wantMsg {
+			t.Errorf("message = %q, want %q", got.Status.Message, wantMsg)
+		}
+		var skipped int
+		for _, ev := range drainRecorderEvents(rec) {
+			if strings.Contains(ev, "SelfConfigSkippedRemoval") {
+				skipped++
+			}
+		}
+		if skipped != 2 {
+			t.Errorf("skipped-removal warning events = %d, want 2", skipped)
+		}
+	})
+
+	t.Run("update-owned skill reports not managed by selfconfig", func(t *testing.T) {
+		before := newParent(
+			[]string{"legacy-skill"},
+			[]metav1.ManagedFieldsEntry{
+				{
+					Manager:   "kubectl-edit",
+					Operation: metav1.ManagedFieldsOperationUpdate,
+					FieldsV1:  &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:skills":{"v:\"legacy-skill\"":{}}}}`)},
+				},
+			},
+		)
+		after := before.DeepCopy()
+
+		sc := &openclawv1alpha1.OpenClawSelfConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "rm-update-owned", Namespace: "default"},
+			Spec: openclawv1alpha1.OpenClawSelfConfigSpec{
+				InstanceRef:  "parent",
+				RemoveSkills: []string{"legacy-skill"},
+			},
+		}
+
+		base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(before, sc).WithStatusSubresource(sc).Build()
+		c := interceptor.NewClient(base, interceptor.Funcs{
+			Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+				writeInstanceIntoUnstructured(t, obj.(*unstructured.Unstructured), after)
+				return nil
+			},
+		})
+		rec := record.NewFakeRecorder(16)
+		r := &OpenClawSelfConfigReconciler{Client: c, APIReader: base, Scheme: scheme, Recorder: rec}
+
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sc)}); err != nil {
+			t.Fatalf("Reconcile error: %v", err)
+		}
+
+		got := &openclawv1alpha1.OpenClawSelfConfig{}
+		if err := base.Get(context.Background(), client.ObjectKeyFromObject(sc), got); err != nil {
+			t.Fatal(err)
+		}
+		wantMsg := `changes applied with warnings: cannot remove skill "legacy-skill": not managed by openclaw-selfconfig`
+		if got.Status.Message != wantMsg {
+			t.Errorf("message = %q, want %q", got.Status.Message, wantMsg)
+		}
+	})
+
+	t.Run("retry after lost removal response emits no ownership conflict", func(t *testing.T) {
+		current := newParent(
+			[]string{"agent-skill"},
+			[]metav1.ManagedFieldsEntry{
+				buildManagedFieldsEntry(SelfConfigFieldManager, `{
+					"f:spec": {
+						"f:skills": {"v:\"agent-skill\"": {}},
+						"f:env": {"k:{\"name\":\"AGENT_VAR\"}": {}},
+						"f:workspace": {"f:initialFiles": {"f:notes.md": {}}}
+					}
+				}`),
+			},
+		)
+		current.Spec.Env = []corev1.EnvVar{{Name: "AGENT_VAR", Value: "1"}}
+		current.Spec.Workspace = &openclawv1alpha1.WorkspaceSpec{
+			InitialFiles: map[string]string{"notes.md": "hello"},
+		}
+
+		sc := &openclawv1alpha1.OpenClawSelfConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "rm-lost-response", Namespace: "default"},
+			Spec: openclawv1alpha1.OpenClawSelfConfigSpec{
+				InstanceRef:          "parent",
+				RemoveSkills:         []string{"agent-skill"},
+				RemoveEnvVars:        []string{"AGENT_VAR"},
+				RemoveWorkspaceFiles: []string{"notes.md"},
+			},
+		}
+
+		base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(current, sc).WithStatusSubresource(sc).Build()
+		var attempts int
+		serverState := current.DeepCopy()
+		reader := interceptor.NewClient(base, interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if inst, ok := obj.(*openclawv1alpha1.OpenClawInstance); ok {
+					serverState.DeepCopyInto(inst)
+					return nil
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		})
+		c := interceptor.NewClient(base, interceptor.Funcs{
+			Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+				attempts++
+				// First attempt lands on the API server (removing all owned items)
+				// and then loses its response.
+				serverState.Spec.Skills = nil
+				serverState.Spec.Env = nil
+				serverState.Spec.Workspace = &openclawv1alpha1.WorkspaceSpec{InitialFiles: map[string]string{}}
+				serverState.ManagedFields = nil
+				if attempts == 1 {
+					return apierrors.NewTimeoutError("no answer in time", 0)
+				}
+				writeInstanceIntoUnstructured(t, obj.(*unstructured.Unstructured), serverState)
+				return nil
+			},
+		})
+		rec := record.NewFakeRecorder(16)
+		r := &OpenClawSelfConfigReconciler{Client: c, APIReader: reader, Scheme: scheme, Recorder: rec}
+		key := client.ObjectKeyFromObject(sc)
+
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); !apierrors.IsTimeout(err) {
+			t.Fatalf("attempt 1 error = %v, want timeout", err)
+		}
+		for _, ev := range drainRecorderEvents(rec) {
+			if strings.Contains(ev, "SelfConfigSkippedRemoval") {
+				t.Errorf("attempt 1 emitted unexpected skipped-removal event: %s", ev)
+			}
+		}
+
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("attempt 2 error = %v, want nil", err)
+		}
+		got := &openclawv1alpha1.OpenClawSelfConfig{}
+		if err := base.Get(context.Background(), key, got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != openclawv1alpha1.SelfConfigPhaseApplied {
+			t.Fatalf("phase = %q, want %q", got.Status.Phase, openclawv1alpha1.SelfConfigPhaseApplied)
+		}
+		if got.Status.Message != "changes applied successfully" {
+			t.Errorf("message = %q, want %q", got.Status.Message, "changes applied successfully")
+		}
+		for _, ev := range drainRecorderEvents(rec) {
+			if strings.Contains(ev, "SelfConfigSkippedRemoval") {
+				t.Errorf("attempt 2 emitted unexpected skipped-removal event: %s", ev)
+			}
+		}
+	})
+
+	t.Run("mixed owned and foreign removal warns only for the foreign skill", func(t *testing.T) {
+		before := newParent(
+			[]string{"agent-skill", "gitops-skill"},
+			[]metav1.ManagedFieldsEntry{
+				buildManagedFieldsEntry(SelfConfigFieldManager, `{
+					"f:spec": {
+						"f:skills": {
+							"v:\"agent-skill\"": {},
+							"v:\"gitops-skill\"": {}
+						}
+					}
+				}`),
+				buildManagedFieldsEntry("flux-system", `{
+					"f:spec": {
+						"f:skills": {
+							"v:\"gitops-skill\"": {}
+						}
+					}
+				}`),
+			},
+		)
+		// After SSA apply, openclaw-selfconfig drops both skills: agent-skill is
+		// removed, while gitops-skill remains because flux-system still owns it.
+		after := before.DeepCopy()
+		after.Spec.Skills = []string{"gitops-skill"}
+		after.ManagedFields = []metav1.ManagedFieldsEntry{
+			buildManagedFieldsEntry("flux-system", `{
+				"f:spec": {
+					"f:skills": {
+						"v:\"gitops-skill\"": {}
+					}
+				}
+			}`),
+		}
+
+		sc := &openclawv1alpha1.OpenClawSelfConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: "rm-mixed", Namespace: "default"},
+			Spec: openclawv1alpha1.OpenClawSelfConfigSpec{
+				InstanceRef:  "parent",
+				RemoveSkills: []string{"agent-skill", "gitops-skill"},
+			},
+		}
+
+		base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(before, sc).WithStatusSubresource(sc).Build()
+		c := interceptor.NewClient(base, interceptor.Funcs{
+			Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+				writeInstanceIntoUnstructured(t, obj.(*unstructured.Unstructured), after)
+				return nil
+			},
+		})
+		rec := record.NewFakeRecorder(16)
+		r := &OpenClawSelfConfigReconciler{Client: c, APIReader: base, Scheme: scheme, Recorder: rec}
+
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sc)}); err != nil {
+			t.Fatalf("Reconcile error: %v", err)
+		}
+
+		got := &openclawv1alpha1.OpenClawSelfConfig{}
+		if err := base.Get(context.Background(), client.ObjectKeyFromObject(sc), got); err != nil {
+			t.Fatal(err)
+		}
+		wantMsg := `changes applied with warnings: cannot remove skill "gitops-skill": managed by field manager "flux-system"`
+		if got.Status.Message != wantMsg {
+			t.Errorf("message = %q, want %q", got.Status.Message, wantMsg)
+		}
+		var skipped []string
+		for _, ev := range drainRecorderEvents(rec) {
+			if strings.Contains(ev, "SelfConfigSkippedRemoval") {
+				skipped = append(skipped, ev)
+			}
+		}
+		if len(skipped) != 1 || !strings.Contains(skipped[0], "gitops-skill") {
+			t.Errorf("skipped-removal events = %v, want single event for gitops-skill", skipped)
+		}
+	})
 }
 
 var _ = Describe("OpenClawSelfConfig Controller", func() {
@@ -524,6 +913,190 @@ var _ = Describe("OpenClawSelfConfig Controller", func() {
 
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sc), sc)).To(Succeed())
 			Expect(sc.Status.Message).To(Equal(`instance "nonexistent" not found`))
+		})
+	})
+
+	Context("When removing skills and checking field ownership", func() {
+		waitForApplied := func(sc *openclawv1alpha1.OpenClawSelfConfig) {
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sc), sc)).To(Succeed())
+				g.Expect(sc.Status.Phase).NotTo(BeEmpty())
+			}, timeout, interval).Should(Succeed())
+			Expect(sc.Status.Phase).To(Equal(openclawv1alpha1.SelfConfigPhaseApplied), sc.Status.Message)
+		}
+
+		skippedRemovalEvents := func(namespace string) []string {
+			var events corev1.EventList
+			Expect(k8sClient.List(ctx, &events, client.InNamespace(namespace))).To(Succeed())
+			var msgs []string
+			for _, ev := range events.Items {
+				if ev.Reason == "SelfConfigSkippedRemoval" {
+					msgs = append(msgs, ev.Message)
+				}
+			}
+			return msgs
+		}
+
+		It("should remove SelfConfig-owned skills including quoted and escaped names without warnings", func() {
+			const (
+				plainSkill   = "@anthropic/mcp-server-fetch"
+				escapedSkill = `skill"with\escape`
+			)
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "test-sc-rm-owned-"}}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+			instance := &openclawv1alpha1.OpenClawInstance{
+				ObjectMeta: metav1.ObjectMeta{Name: "parent", Namespace: ns.Name},
+				Spec: openclawv1alpha1.OpenClawInstanceSpec{
+					SelfConfigure: openclawv1alpha1.SelfConfigureSpec{
+						Enabled:        true,
+						AllowedActions: []openclawv1alpha1.SelfConfigAction{openclawv1alpha1.SelfConfigActionSkills},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+
+			addReq := &openclawv1alpha1.OpenClawSelfConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: "add-skills", Namespace: ns.Name},
+				Spec: openclawv1alpha1.OpenClawSelfConfigSpec{
+					InstanceRef: instance.Name,
+					AddSkills:   []string{plainSkill, escapedSkill},
+				},
+			}
+			Expect(k8sClient.Create(ctx, addReq)).To(Succeed())
+			waitForApplied(addReq)
+
+			// Verify real API-server managedFields decode both skills.
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
+			owned := extractOwnedSkills(instance.GetManagedFields())
+			Expect(owned).To(HaveKeyWithValue(plainSkill, true))
+			Expect(owned).To(HaveKeyWithValue(escapedSkill, true))
+			Expect(findSkillFieldManager(instance.GetManagedFields(), plainSkill)).To(Equal(SelfConfigFieldManager))
+			Expect(findSkillFieldManager(instance.GetManagedFields(), escapedSkill)).To(Equal(SelfConfigFieldManager))
+
+			rmReq := &openclawv1alpha1.OpenClawSelfConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: "remove-skills", Namespace: ns.Name},
+				Spec: openclawv1alpha1.OpenClawSelfConfigSpec{
+					InstanceRef:  instance.Name,
+					RemoveSkills: []string{plainSkill, escapedSkill},
+				},
+			}
+			Expect(k8sClient.Create(ctx, rmReq)).To(Succeed())
+			waitForApplied(rmReq)
+			Expect(rmReq.Status.Message).To(Equal("changes applied successfully"))
+
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
+			Expect(instance.Spec.Skills).To(BeEmpty())
+			Expect(skippedRemovalEvents(ns.Name)).To(BeEmpty())
+		})
+
+		It("should report the foreign field manager when removing foreign-owned skills", func() {
+			const (
+				foreignSkill        = "gitops-skill"
+				foreignEscapedSkill = `foreign"skill\escape`
+			)
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "test-sc-rm-foreign-"}}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+			instance := &openclawv1alpha1.OpenClawInstance{
+				ObjectMeta: metav1.ObjectMeta{Name: "parent", Namespace: ns.Name},
+				Spec: openclawv1alpha1.OpenClawInstanceSpec{
+					SelfConfigure: openclawv1alpha1.SelfConfigureSpec{
+						Enabled:        true,
+						AllowedActions: []openclawv1alpha1.SelfConfigAction{openclawv1alpha1.SelfConfigActionSkills},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+
+			foreignPatch := &unstructured.Unstructured{
+				Object: map[string]interface{}{
+					"apiVersion": openclawv1alpha1.GroupVersion.String(),
+					"kind":       "OpenClawInstance",
+					"metadata": map[string]interface{}{
+						"name":      instance.Name,
+						"namespace": ns.Name,
+					},
+					"spec": map[string]interface{}{
+						"skills": []interface{}{foreignSkill, foreignEscapedSkill},
+					},
+				},
+			}
+			Expect(k8sClient.Patch(ctx, foreignPatch, client.Apply, client.FieldOwner("flux-system"), client.ForceOwnership)).To(Succeed())
+
+			rmReq := &openclawv1alpha1.OpenClawSelfConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: "remove-foreign", Namespace: ns.Name},
+				Spec: openclawv1alpha1.OpenClawSelfConfigSpec{
+					InstanceRef:  instance.Name,
+					RemoveSkills: []string{foreignSkill, foreignEscapedSkill},
+				},
+			}
+			Expect(k8sClient.Create(ctx, rmReq)).To(Succeed())
+			waitForApplied(rmReq)
+
+			want1 := fmt.Sprintf("cannot remove skill %q: managed by field manager %q", foreignSkill, "flux-system")
+			want2 := fmt.Sprintf("cannot remove skill %q: managed by field manager %q", foreignEscapedSkill, "flux-system")
+			Expect(rmReq.Status.Message).To(Equal("changes applied with warnings: " + want1 + "; " + want2))
+
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
+			Expect(instance.Spec.Skills).To(ConsistOf(foreignSkill, foreignEscapedSkill))
+			Eventually(func() []string { return skippedRemovalEvents(ns.Name) }, timeout, interval).Should(ConsistOf(want1, want2))
+		})
+
+		It("should not claim an ownership conflict when retrying a removal whose response was lost", func() {
+			const ownedSkill = "@anthropic/mcp-server-fetch"
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "test-sc-rm-retry-"}}
+			Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+			instance := &openclawv1alpha1.OpenClawInstance{
+				ObjectMeta: metav1.ObjectMeta{Name: "parent", Namespace: ns.Name},
+				Spec: openclawv1alpha1.OpenClawInstanceSpec{
+					SelfConfigure: openclawv1alpha1.SelfConfigureSpec{
+						Enabled: true,
+						AllowedActions: []openclawv1alpha1.SelfConfigAction{
+							openclawv1alpha1.SelfConfigActionSkills,
+							openclawv1alpha1.SelfConfigActionEnvVars,
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, instance)).To(Succeed())
+
+			addReq := &openclawv1alpha1.OpenClawSelfConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: "add-items", Namespace: ns.Name},
+				Spec: openclawv1alpha1.OpenClawSelfConfigSpec{
+					InstanceRef: instance.Name,
+					AddSkills:   []string{ownedSkill},
+					AddEnvVars:  []openclawv1alpha1.SelfConfigEnvVar{{Name: "RETRY_VAR", Value: "1"}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, addReq)).To(Succeed())
+			waitForApplied(addReq)
+
+			fault := &applyFault{err: apierrors.NewTimeoutError("no answer in time", 0), lands: true}
+			key := client.ObjectKeyFromObject(instance)
+			applyFaults.Store(key, fault)
+			DeferCleanup(func() { applyFaults.Delete(key) })
+
+			rmReq := &openclawv1alpha1.OpenClawSelfConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: "remove-items", Namespace: ns.Name},
+				Spec: openclawv1alpha1.OpenClawSelfConfigSpec{
+					InstanceRef:   instance.Name,
+					RemoveSkills:  []string{ownedSkill},
+					RemoveEnvVars: []string{"RETRY_VAR"},
+				},
+			}
+			Expect(k8sClient.Create(ctx, rmReq)).To(Succeed())
+
+			Eventually(fault.attempts.Load, timeout, 100*time.Millisecond).Should(BeNumerically(">=", 3), "the removal apply should be retried")
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
+			Expect(instance.Spec.Skills).To(BeEmpty())
+			Expect(instance.Spec.Env).To(BeEmpty())
+
+			fault.lifted.Store(true)
+			waitForApplied(rmReq)
+			Expect(rmReq.Status.Message).To(Equal("changes applied successfully"))
+			Expect(skippedRemovalEvents(ns.Name)).To(BeEmpty())
 		})
 	})
 })

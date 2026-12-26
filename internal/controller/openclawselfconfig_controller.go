@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -130,50 +131,6 @@ func (r *OpenClawSelfConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 			fmt.Sprintf("failed to build apply spec: %v", err))
 	}
 
-	// Check managed fields for removal attempts on unowned items.
-	// These checks are purely informational - SSA naturally prevents removing
-	// items not owned by our field manager. The apply spec still includes the
-	// removals, but SSA will simply not remove items owned by other managers.
-	// We emit warnings so users understand why certain removals had no effect.
-	managedFields := instance.GetManagedFields()
-	var warnings []string
-
-	if len(sc.Spec.RemoveSkills) > 0 {
-		ownedSkills := extractOwnedSkills(managedFields)
-		for _, s := range sc.Spec.RemoveSkills {
-			if msg := checkRemovalOwnership(s, "skill", ownedSkills, func(name string) string {
-				return findSkillFieldManager(managedFields, name)
-			}); msg != "" {
-				warnings = append(warnings, msg)
-				r.Recorder.Event(instance, "Warning", "SelfConfigSkippedRemoval", msg)
-			}
-		}
-	}
-
-	if len(sc.Spec.RemoveEnvVars) > 0 {
-		ownedEnv := extractOwnedEnvVars(managedFields)
-		for _, name := range sc.Spec.RemoveEnvVars {
-			if msg := checkRemovalOwnership(name, "env var", ownedEnv, func(name string) string {
-				return findEnvVarFieldManager(managedFields, name)
-			}); msg != "" {
-				warnings = append(warnings, msg)
-				r.Recorder.Event(instance, "Warning", "SelfConfigSkippedRemoval", msg)
-			}
-		}
-	}
-
-	if len(sc.Spec.RemoveWorkspaceFiles) > 0 {
-		ownedFiles := extractOwnedWorkspaceFiles(managedFields)
-		for _, name := range sc.Spec.RemoveWorkspaceFiles {
-			if msg := checkRemovalOwnership(name, "workspace file", ownedFiles, func(name string) string {
-				return findWorkspaceFileFieldManager(managedFields, name)
-			}); msg != "" {
-				warnings = append(warnings, msg)
-				r.Recorder.Event(instance, "Warning", "SelfConfigSkippedRemoval", msg)
-			}
-		}
-	}
-
 	// Apply changes using Server-Side Apply with dedicated field manager.
 	// Use unstructured to preserve empty slices/maps in the JSON payload,
 	// which typed objects with omitempty would drop. This ensures the field
@@ -218,6 +175,24 @@ func (r *OpenClawSelfConfigReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return r.setTerminalStatus(ctx, sc, openclawv1alpha1.SelfConfigPhaseFailed, msg)
 	}
 
+	// Check post-apply state for removal attempts that SSA kept because
+	// another field manager still owns the item. Inspecting the applied result
+	// avoids false ownership warnings when an item was already removed (for
+	// example on a retry after a lost apply response) and catches items kept
+	// by shared or foreign ownership.
+	var warnings []string
+	if len(sc.Spec.RemoveSkills) > 0 || len(sc.Spec.RemoveEnvVars) > 0 || len(sc.Spec.RemoveWorkspaceFiles) > 0 {
+		appliedInstance, err := decodeAppliedInstance(applyObj)
+		if err != nil {
+			logger.Error(err, "failed to decode applied instance for removal diagnostics")
+		} else {
+			warnings = collectSkippedRemovalWarnings(sc, appliedInstance)
+			for _, msg := range warnings {
+				r.Recorder.Event(instance, "Warning", "SelfConfigSkippedRemoval", msg)
+			}
+		}
+	}
+
 	// Set owner reference to parent instance (for GC on instance deletion)
 	if err := controllerutil.SetOwnerReference(instance, sc, r.Scheme); err != nil {
 		logger.Error(err, "failed to set owner reference")
@@ -260,6 +235,88 @@ func (r *OpenClawSelfConfigReconciler) setTerminalStatus(
 
 	// Requeue for TTL cleanup
 	return ctrl.Result{RequeueAfter: SelfConfigTTL}, nil
+}
+
+// decodeAppliedInstance converts the unstructured SSA response into a typed
+// OpenClawInstance via JSON so custom unmarshalers (such as metav1.FieldsV1)
+// preserve raw managedFields bytes.
+func decodeAppliedInstance(obj *unstructured.Unstructured) (*openclawv1alpha1.OpenClawInstance, error) {
+	raw, err := obj.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	var instance openclawv1alpha1.OpenClawInstance
+	if err := json.Unmarshal(raw, &instance); err != nil {
+		return nil, err
+	}
+	return &instance, nil
+}
+
+// collectSkippedRemovalWarnings inspects the post-apply instance and returns
+// ownership warning messages for requested removals that remain on the instance
+// because they are not owned by the SelfConfig field manager.
+func collectSkippedRemovalWarnings(
+	sc *openclawv1alpha1.OpenClawSelfConfig,
+	applied *openclawv1alpha1.OpenClawInstance,
+) []string {
+	managedFields := applied.GetManagedFields()
+	var warnings []string
+
+	if len(sc.Spec.RemoveSkills) > 0 {
+		remainingSkills := make(map[string]bool, len(applied.Spec.Skills))
+		for _, s := range applied.Spec.Skills {
+			remainingSkills[s] = true
+		}
+		ownedSkills := extractOwnedSkills(managedFields)
+		for _, s := range sc.Spec.RemoveSkills {
+			if !remainingSkills[s] {
+				continue
+			}
+			if msg := checkRemovalOwnership(s, "skill", ownedSkills, func(name string) string {
+				return findSkillFieldManager(managedFields, name)
+			}); msg != "" {
+				warnings = append(warnings, msg)
+			}
+		}
+	}
+
+	if len(sc.Spec.RemoveEnvVars) > 0 {
+		remainingEnv := make(map[string]bool, len(applied.Spec.Env))
+		for _, ev := range applied.Spec.Env {
+			remainingEnv[ev.Name] = true
+		}
+		ownedEnv := extractOwnedEnvVars(managedFields)
+		for _, name := range sc.Spec.RemoveEnvVars {
+			if !remainingEnv[name] {
+				continue
+			}
+			if msg := checkRemovalOwnership(name, "env var", ownedEnv, func(name string) string {
+				return findEnvVarFieldManager(managedFields, name)
+			}); msg != "" {
+				warnings = append(warnings, msg)
+			}
+		}
+	}
+
+	if len(sc.Spec.RemoveWorkspaceFiles) > 0 {
+		var remainingFiles map[string]string
+		if applied.Spec.Workspace != nil {
+			remainingFiles = applied.Spec.Workspace.InitialFiles
+		}
+		ownedFiles := extractOwnedWorkspaceFiles(managedFields)
+		for _, name := range sc.Spec.RemoveWorkspaceFiles {
+			if _, exists := remainingFiles[name]; !exists {
+				continue
+			}
+			if msg := checkRemovalOwnership(name, "workspace file", ownedFiles, func(name string) string {
+				return findWorkspaceFileFieldManager(managedFields, name)
+			}); msg != "" {
+				warnings = append(warnings, msg)
+			}
+		}
+	}
+
+	return warnings
 }
 
 // SetupWithManager sets up the controller with the Manager.

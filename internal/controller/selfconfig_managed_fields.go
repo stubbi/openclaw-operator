@@ -24,7 +24,7 @@ import (
 )
 
 // managedFieldsSet is a recursive map structure representing SSA managed fields.
-// Keys are field paths like "f:spec", "f:skills", "v:skill-name", "k:{\"name\":\"VAR\"}".
+// Keys are field paths like "f:spec", "f:skills", "v:\"skill-name\"", "k:{\"name\":\"VAR\"}".
 type managedFieldsSet map[string]interface{}
 
 // findSelfConfigFields returns the managed fields set for the SelfConfig field manager,
@@ -108,8 +108,8 @@ func extractOwnedSkills(managedFields []metav1.ManagedFieldsEntry) map[string]bo
 	result := make(map[string]bool)
 	for key := range skillsContainer {
 		// Set items use the format v:"skill-name"
-		if strings.HasPrefix(key, "v:") {
-			result[key[2:]] = true
+		if skill, ok := extractValueFromSetKey(key); ok {
+			result[skill] = true
 		}
 	}
 	return result
@@ -164,7 +164,11 @@ func extractOwnedWorkspaceFiles(managedFields []metav1.ManagedFieldsEntry) map[s
 
 // findSkillFieldManager returns the field manager that owns a given skill.
 func findSkillFieldManager(managedFields []metav1.ManagedFieldsEntry, skill string) string {
-	return findFieldManagerByKey(managedFields, "v:"+skill, "f:spec", "f:skills")
+	key := formatSkillSetKey(skill)
+	if key == "" {
+		return ""
+	}
+	return findFieldManagerByKey(managedFields, key, "f:spec", "f:skills")
 }
 
 // findEnvVarFieldManager returns the field manager that owns a given env var.
@@ -190,4 +194,25 @@ func extractNameFromMapKey(key string) string {
 		return ""
 	}
 	return parsed["name"]
+}
+
+// extractValueFromSetKey decodes the string value from an SSA set key like v:"skill-name".
+func extractValueFromSetKey(key string) (string, bool) {
+	if !strings.HasPrefix(key, "v:") {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal([]byte(key[2:]), &value); err != nil {
+		return "", false
+	}
+	return value, true
+}
+
+// formatSkillSetKey encodes a skill name into an SSA set key like v:"skill-name".
+func formatSkillSetKey(skill string) string {
+	encoded, err := json.Marshal(skill)
+	if err != nil {
+		return ""
+	}
+	return "v:" + string(encoded)
 }
