@@ -88,6 +88,11 @@ bench: ## Run benchmarks for resource builders.
 ##@ Conformance
 
 CONFORMANCE_KIND_CLUSTER ?= openclaw-conformance
+CONFORMANCE_CHART ?= charts/openclaw-operator
+# The newest release before HEAD. A release tag is compared with the release
+# before it, not with itself.
+CONFORMANCE_PRIOR_REF ?= $(shell git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null)
+CONFORMANCE_PRIOR_DIR = bin/conformance-prior-$(CONFORMANCE_PRIOR_REF)
 
 .PHONY: conformance-kind-up
 conformance-kind-up: ## Spin up a fresh kind cluster for conformance.
@@ -100,7 +105,21 @@ conformance-kind-down: ## Tear down the conformance kind cluster.
 .PHONY: conformance-install
 conformance-install: docker-build ## Install operator + CRDs onto the conformance cluster.
 	kind load docker-image $(IMG) --name $(CONFORMANCE_KIND_CLUSTER)
-	helm upgrade --install openclaw-operator charts/openclaw-operator \
+	$(MAKE) conformance-deploy
+
+.PHONY: conformance-install-prior
+conformance-install-prior: ## Install the previous release, built from its tag, onto a fresh conformance cluster.
+	@test -n "$(CONFORMANCE_PRIOR_REF)" || { echo "::error::no release tag before HEAD; fetch the tags or set CONFORMANCE_PRIOR_REF"; exit 1; }
+	@echo "previous release: $(CONFORMANCE_PRIOR_REF)"
+	git archive $(CONFORMANCE_PRIOR_REF) | $(CONTAINER_TOOL) build -t openclaw-operator:$(CONFORMANCE_PRIOR_REF) -
+	kind load docker-image openclaw-operator:$(CONFORMANCE_PRIOR_REF) --name $(CONFORMANCE_KIND_CLUSTER)
+	mkdir -p $(CONFORMANCE_PRIOR_DIR)
+	git archive $(CONFORMANCE_PRIOR_REF) charts/openclaw-operator | tar -x -C $(CONFORMANCE_PRIOR_DIR)
+	$(MAKE) conformance-deploy IMG=openclaw-operator:$(CONFORMANCE_PRIOR_REF) CONFORMANCE_CHART=$(CONFORMANCE_PRIOR_DIR)/charts/openclaw-operator
+
+.PHONY: conformance-deploy
+conformance-deploy: ## Install or upgrade the chart on the conformance cluster (the image must be loaded).
+	helm upgrade --install openclaw-operator $(CONFORMANCE_CHART) \
 	  --namespace openclaw-system --create-namespace \
 	  --set image.repository=$(shell echo $(IMG) | cut -d: -f1) \
 	  --set image.tag=$(shell echo $(IMG) | cut -d: -f2) \
@@ -129,8 +148,9 @@ conformance-idempotency: ## Run the idempotency conformance category.
 	cd test/conformance && go test -v -timeout 30m -ginkgo.v -ginkgo.focus="idempotency" ./...
 
 .PHONY: conformance-upgrade
-conformance-upgrade: ## Run the upgrade-path conformance category.
-	cd test/conformance && go test -v -timeout 60m -ginkgo.v -ginkgo.focus="upgrade-path matrix" ./...
+conformance-upgrade: docker-build ## Upgrade from the release installed by conformance-install-prior to HEAD and check running instances.
+	kind load docker-image $(IMG) --name $(CONFORMANCE_KIND_CLUSTER)
+	cd test/conformance && CONFORMANCE_UPGRADE_IMG=$(IMG) go test -v -timeout 60m -ginkgo.v -ginkgo.focus="upgrade-path matrix" ./...
 
 .PHONY: conformance-gitops
 conformance-gitops: ## Run the GitOps coexistence conformance category.
