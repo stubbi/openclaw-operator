@@ -115,6 +115,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 } # the release tags, to build the previous release
       - uses: actions/setup-go@v5
         with: { go-version: '${{ env.GO_VERSION }}' }
       - name: Select job-owned kubeconfig
@@ -128,12 +129,8 @@ jobs:
           config: hack/kind-config.yaml
           kubeconfig: ${{ env.KUBECONFIG }}
       - uses: azure/setup-helm@v4
-      - run: make docker-build IMG=openclaw-operator:dev
-      - run: make conformance-install IMG=openclaw-operator:dev CONFORMANCE_KIND_CLUSTER=openclaw-conformance
-      - env:
-          CONFORMANCE_FULL: '1'
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: make conformance-upgrade
+      - run: make conformance-install-prior CONFORMANCE_KIND_CLUSTER=openclaw-conformance
+      - run: make conformance-upgrade IMG=openclaw-operator:dev CONFORMANCE_KIND_CLUSTER=openclaw-conformance
 
   # PR runs are advisory; nightly and release-tag runs gate releases.
   required:
