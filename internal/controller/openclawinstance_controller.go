@@ -506,7 +506,8 @@ func (r *OpenClawInstanceReconciler) reconcileResources(ctx context.Context, ins
 			var resolved *resources.ResolvedSkillPacks
 			resolved, err = r.SkillPackResolver.Resolve(ctx, packNames)
 			if err != nil {
-				logger.Error(err, "Failed to resolve skill packs, continuing without them", "packs", packNames)
+				logger.Error(err, "Failed to resolve skill packs, continuing without them", "packs", packNames,
+					"githubResponse", skillpacks.ErrorResponse(err))
 				resolveErrs = append(resolveErrs, err.Error())
 			} else {
 				skillPacks = resolved
@@ -518,7 +519,7 @@ func (r *OpenClawInstanceReconciler) reconcileResources(ctx context.Context, ins
 			resolved, err = r.SkillPackResolver.Resolve(ctx, wp.packs)
 			if err != nil {
 				logger.Error(err, "Failed to resolve workspace skill packs, continuing without them",
-					"workspace", wp.wsName, "packs", wp.packs)
+					"workspace", wp.wsName, "packs", wp.packs, "githubResponse", skillpacks.ErrorResponse(err))
 				resolveErrs = append(resolveErrs, fmt.Sprintf("workspace %q: %v", wp.wsName, err))
 				continue
 			}

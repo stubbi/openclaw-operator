@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -35,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	openclawv1alpha1 "github.com/paperclipinc/openclaw-operator/api/v1alpha1"
+	"github.com/paperclipinc/openclaw-operator/internal/skillpacks"
 )
 
 var (
@@ -97,6 +99,7 @@ var _ = BeforeSuite(func() {
 		OperatorNamespace: "default",
 		NativeSidecars:    nativeSidecars,
 		APIReader:         mgr.GetAPIReader(),
+		SkillPackResolver: skillpacks.NewResolver(5*time.Minute, "", skillpacks.WithBaseURL(startFakeGitHub())),
 	}).SetupWithManager(mgr)
 	Expect(err).NotTo(HaveOccurred())
 

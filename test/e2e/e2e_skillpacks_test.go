@@ -34,9 +34,7 @@ import (
 )
 
 var _ = Describe("Skill Pack Resolution", func() {
-	// The test skill pack lives in this repo at test/testdata/skill-packs/test-skill/.
-	// The e2e test uses the current branch (via E2E_SKILL_PACK_REF) to resolve it
-	// from GitHub, exercising the full GitHub Contents API flow.
+	// Exercises the full GitHub Contents API flow, see testSkillPack.
 
 	Context("When creating an instance with a pack: skill", func() {
 		var namespace string
@@ -48,6 +46,7 @@ var _ = Describe("Skill Pack Resolution", func() {
 		})
 
 		AfterEach(func() {
+			reportFailedInstances(namespace)
 			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
 			_ = k8sClient.Delete(ctx, ns)
 		})
@@ -56,16 +55,6 @@ var _ = Describe("Skill Pack Resolution", func() {
 			if os.Getenv("E2E_SKIP_RESOURCE_VALIDATION") == "true" {
 				Skip("Skipping resource validation in minimal mode")
 			}
-
-			// Use the branch ref from env, or default to main.
-			// CI sets E2E_SKILL_PACK_REF to the PR branch so the test
-			// resolves the skill pack from the branch being tested.
-			ref := os.Getenv("E2E_SKILL_PACK_REF")
-			if ref == "" {
-				ref = "main"
-			}
-
-			packRef := "pack:paperclipinc/openclaw-operator/test/testdata/skill-packs/test-skill@" + ref
 
 			instanceName := "skillpack-test"
 
@@ -82,12 +71,12 @@ var _ = Describe("Skill Pack Resolution", func() {
 						Repository: "ghcr.io/openclaw/openclaw",
 						Tag:        "latest",
 					},
-					Skills: []string{packRef},
+					Skills: []string{testSkillPack()},
 				},
 			}
 			Expect(k8sClient.Create(ctx, instance)).Should(Succeed())
+			waitForSkillPacks(instance)
 
-			// Wait for the StatefulSet to be created (signals reconciliation completed)
 			statefulSet := &appsv1.StatefulSet{}
 			Eventually(func() error {
 				return k8sClient.Get(ctx, types.NamespacedName{
@@ -159,15 +148,9 @@ var _ = Describe("Skill Pack Resolution", func() {
 			Expect(json.Unmarshal([]byte(configJSON), &config)).To(Succeed())
 
 			// Navigate to skills.entries
-			skillsSection, ok := config["skills"].(map[string]interface{})
-			if ok {
-				entries, ok := skillsSection["entries"].(map[string]interface{})
-				if ok {
-					testEntry, ok := entries["test-skill"].(map[string]interface{})
-					Expect(ok).To(BeTrue(), "config should have test-skill entry")
-					Expect(testEntry["enabled"]).To(BeTrue(), "test-skill should be enabled")
-				}
-			}
+			Expect(config).To(HaveKeyWithValue("skills", HaveKeyWithValue("entries",
+				HaveKeyWithValue("test-skill", HaveKeyWithValue("enabled", true)))),
+				"test-skill should be enabled")
 
 			// pack: skills should NOT appear in the init-skills container
 			// (they are handled by the init-config container, not clawhub/npm)
