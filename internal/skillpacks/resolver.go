@@ -22,12 +22,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"path"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/paperclipinc/openclaw-operator/internal/resources"
 )
@@ -38,6 +40,56 @@ const defaultBaseURL = "https://api.github.com"
 // Wrapping allows callers to detect a missing resource (e.g. missing skillpack.json)
 // without relying on error message substrings.
 var errNotFound = errors.New("not found")
+
+const (
+	// Limits for what an apiError keeps of a response.
+	maxErrorBodyBytes  = 4096
+	maxErrorValueRunes = 256
+)
+
+// errorResponseHeaders are the response headers an apiError keeps.
+var errorResponseHeaders = []string{
+	"X-GitHub-Request-Id",
+	"X-RateLimit-Limit",
+	"X-RateLimit-Remaining",
+	"X-RateLimit-Reset",
+	"X-RateLimit-Resource",
+	"Retry-After",
+}
+
+// apiError is an unsuccessful GitHub API response.
+type apiError struct {
+	StatusCode int
+	Resource   string // what was requested, for example "owner/repo/path"
+
+	// Response has the message and the selected headers of the response, for the
+	// log only: request IDs and counters differ on every attempt.
+	Response map[string]string
+}
+
+// Error returns the same text for every attempt that fails for the same reason.
+// It ends up in the SkillPacksReady condition, and a condition that changes on
+// every attempt would make each status update trigger the next attempt.
+func (e *apiError) Error() string {
+	msg := fmt.Sprintf("unexpected status %d for %s", e.StatusCode, e.Resource)
+	switch {
+	case e.Response["X-RateLimit-Remaining"] == "0":
+		msg += " (GitHub API rate limit exhausted)"
+	case e.Response["Retry-After"] != "":
+		msg += " (GitHub asks to retry later)"
+	}
+	return msg
+}
+
+// ErrorResponse returns what is known about the GitHub API response that caused
+// err, or nil. It is meant for the log, see apiError.
+func ErrorResponse(err error) map[string]string {
+	var apiErr *apiError
+	if errors.As(err, &apiErr) {
+		return apiErr.Response
+	}
+	return nil
+}
 
 // Resolver fetches skill pack manifests and files from GitHub repositories.
 type Resolver struct {
@@ -88,15 +140,27 @@ type treeResponse struct {
 	Truncated bool        `json:"truncated"`
 }
 
+// Option configures a Resolver.
+type Option func(*Resolver)
+
+// WithBaseURL makes the resolver use another GitHub API base URL.
+func WithBaseURL(baseURL string) Option {
+	return func(r *Resolver) { r.baseURL = baseURL }
+}
+
 // NewResolver creates a new GitHub-based skill pack resolver.
-func NewResolver(cacheTTL time.Duration, githubToken string) *Resolver {
-	return &Resolver{
+func NewResolver(cacheTTL time.Duration, githubToken string, opts ...Option) *Resolver {
+	r := &Resolver{
 		cacheTTL:    cacheTTL,
 		httpClient:  &http.Client{Timeout: 30 * time.Second},
 		githubToken: githubToken,
 		baseURL:     defaultBaseURL,
 		cache:       make(map[string]*cacheEntry),
 	}
+	for _, opt := range opts {
+		opt(r)
+	}
+	return r
 }
 
 // Resolve fetches and resolves the given pack names from GitHub.
@@ -260,7 +324,7 @@ func (r *Resolver) fetchFile(ctx context.Context, owner, repo, filePath, ref str
 		return nil, fmt.Errorf("%w: %s/%s/%s", errNotFound, owner, repo, filePath)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status %d for %s/%s/%s", resp.StatusCode, owner, repo, filePath)
+		return nil, r.newAPIError(resp, fmt.Sprintf("%s/%s/%s", owner, repo, filePath))
 	}
 
 	var cr contentsResponse
@@ -280,6 +344,40 @@ func (r *Resolver) fetchFile(ctx context.Context, owner, repo, filePath, ref str
 	}
 
 	return data, nil
+}
+
+// newAPIError reads what is worth keeping from an unsuccessful response.
+func (r *Resolver) newAPIError(resp *http.Response, resource string) *apiError {
+	apiErr := &apiError{StatusCode: resp.StatusCode, Resource: resource, Response: map[string]string{}}
+	for _, name := range errorResponseHeaders {
+		if value := r.sanitize(resp.Header.Get(name)); value != "" {
+			apiErr.Response[name] = value
+		}
+	}
+	// GitHub explains errors in a JSON "message". Anything else, such as the
+	// HTML page of a proxy, is left out.
+	var body struct {
+		Message string `json:"message"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, maxErrorBodyBytes)).Decode(&body) == nil && body.Message != "" {
+		apiErr.Response["message"] = r.sanitize(body.Message)
+	}
+	return apiErr
+}
+
+// sanitize makes a value from a response safe to log: without the GitHub token,
+// on one line and of limited length.
+func (r *Resolver) sanitize(value string) string {
+	if r.githubToken != "" {
+		value = strings.ReplaceAll(value, r.githubToken, "[redacted]")
+	}
+	runes := []rune(strings.Join(strings.FieldsFunc(value, func(c rune) bool {
+		return unicode.IsSpace(c) || !unicode.IsPrint(c)
+	}), " "))
+	if len(runes) > maxErrorValueRunes {
+		return string(runes[:maxErrorValueRunes]) + "..."
+	}
+	return string(runes)
 }
 
 // fetchTree retrieves the recursive Git tree for a ref. Passes the ref name
@@ -312,7 +410,7 @@ func (r *Resolver) fetchTree(ctx context.Context, owner, repo, ref string) (*tre
 		return nil, fmt.Errorf("%w: tree %s/%s@%s", errNotFound, owner, repo, treeRef)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status %d for tree %s/%s@%s", resp.StatusCode, owner, repo, treeRef)
+		return nil, r.newAPIError(resp, fmt.Sprintf("tree %s/%s@%s", owner, repo, treeRef))
 	}
 
 	var tr treeResponse

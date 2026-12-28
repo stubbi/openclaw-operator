@@ -292,6 +292,8 @@ jobs:
     # binary is what reports a hang, with the failing spec named, rather than
     # the job being cut off with no test output at all.
     timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -339,9 +341,21 @@ jobs:
         run: |
           make deploy IMG=${{ env.REGISTRY }}/${{ steps.image.outputs.name }}:e2e
 
+      # The skill pack specs read from the GitHub API. Without a token that is
+      # limited to 60 requests an hour for the runner's IP address, and other
+      # jobs may have used them up.
+      - name: Give the operator the job's read-only GitHub token
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          printf %s "$GITHUB_TOKEN" | kubectl create secret generic e2e-github-token \
+            -n openclaw-operator-system --from-file=GITHUB_TOKEN=/dev/stdin
+          kubectl set env deployment/openclaw-operator-controller-manager \
+            -n openclaw-operator-system --from=secret/e2e-github-token
+
       - name: Wait for operator
         run: |
-          kubectl wait --for=condition=available --timeout=180s deployment/openclaw-operator-controller-manager -n openclaw-operator-system
+          kubectl rollout status --timeout=180s deployment/openclaw-operator-controller-manager -n openclaw-operator-system
 
       - name: Debug operator status
         if: failure()
@@ -359,6 +373,9 @@ jobs:
         run: make test-e2e
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          # The commit this job checked out, for a pull request its merge commit.
+          E2E_SKILL_PACK_REPO: ${{ github.repository }}
+          E2E_SKILL_PACK_REF: ${{ github.sha }}
 
       # The scorecard reads the bundle files only. It does not pull the
       # operator image, so the version does not have to be published yet.

@@ -169,7 +169,7 @@ kubectl describe openclawinstance my-assistant -n openclaw | grep SkillPack
 
 **Common causes**:
 
-1. **GitHub API unreachable**: The operator fetches skill packs from GitHub. If GitHub is down or the cluster has no egress access, resolution fails. The instance provisions without skill packs and retries on the next reconcile (30s).
+1. **GitHub API unreachable**: The operator fetches skill packs from GitHub. If GitHub is down or the cluster has no egress access, resolution fails. The instance provisions without skill packs. The operator tries again every 10 seconds until the pod is ready, and every 5 minutes after that.
 
 2. **Invalid pack reference**: Verify the `pack:` skill references are valid `owner/repo/path[@ref]` format:
    ```bash
@@ -177,6 +177,14 @@ kubectl describe openclawinstance my-assistant -n openclaw | grep SkillPack
    ```
 
 3. **Missing GITHUB_TOKEN**: Private skill pack repositories require a GitHub token. Verify the operator has the `GITHUB_TOKEN` environment variable set.
+
+4. **GitHub rate limit**: The condition says `GitHub API rate limit exhausted`. Without a `GITHUB_TOKEN`, GitHub allows 60 requests an hour for each IP address, and each file of a pack is one request. Set the token to raise the limit.
+
+For errors from GitHub, the operator log has the request ID, the rate limit headers and GitHub's message in the `githubResponse` field:
+
+```bash
+kubectl logs -n openclaw-system deploy/openclaw-operator | grep githubResponse
+```
 
 **Resolution**: The operator automatically retries skill pack resolution on every reconcile. Once GitHub is reachable again, the instance transitions from `Degraded` to `Running`. The operator also uses stale cache - if a previous successful resolution exists, it will use that data even after the cache TTL expires.
 
