@@ -876,7 +876,7 @@ _Appears in:_
 | `registry` _string_ | Registry is the default container image registry override applied to<br />instances where spec.registry is unset. Replaces the registry prefix of<br />all container images (main, sidecars, init containers).<br />Example: "my-registry.example.com". |  | Optional: \{\} <br /> |
 | `image` _[ImageSpec](#imagespec)_ | Image is the default container image configuration applied to instances<br />where the corresponding instance fields are unset. Each sub-field is<br />merged independently (e.g. a cluster-default tag still applies even when<br />the instance sets its own repository). |  | Optional: \{\} <br /> |
 | `env` _[EnvVar](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.31/#envvar-v1-core) array_ | Env is a list of default environment variables merged into every<br />instance's container env. Instance-level env entries with the same Name<br />override the cluster default for that name. Defaults appear first in<br />the resulting env list, followed by instance-only names. |  | Optional: \{\} <br /> |
-| `runtimeDeps` _[RuntimeDepsSpec](#runtimedepsspec)_ | RuntimeDeps configures the default set of built-in init containers<br />(pnpm, Python) applied to instances where the corresponding fields are<br />unset. A cluster default of true for a runtime dep is always applied<br />unless the instance explicitly opts out (sets the field to false).<br />NOTE: because the enablement fields are plain booleans, "unset" and<br />"false" are indistinguishable; those fields are OR-merged here. UVImage<br />follows normal precedence and applies only when the instance omits it. |  | Optional: \{\} <br /> |
+| `runtimeDeps` _[RuntimeDepsSpec](#runtimedepsspec)_ | RuntimeDeps configures the default set of built-in init containers<br />(pnpm, Python) applied to instances where the corresponding fields are<br />unset. A cluster default of true for a runtime dep is always applied<br />unless the instance explicitly opts out (sets the field to false).<br />NOTE: because Pnpm and Python are plain booleans, "unset" and "false" are<br />indistinguishable; those fields are OR-merged here. UV, Pip and UVImage<br />follow normal precedence and apply only when the instance omits them. |  | Optional: \{\} <br /> |
 
 
 #### OpenClawInstance
@@ -1231,6 +1231,8 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `pnpm` _boolean_ | Pnpm installs pnpm via corepack for npm-based MCP servers and skills. |  | Optional: \{\} <br /> |
 | `python` _boolean_ | Python installs Python 3.12 and uv for Python-based MCP servers and skills. |  | Optional: \{\} <br /> |
+| `uv` _boolean_ | UV controls whether every pod start makes sure that ~/.local/bin/uv<br />exists, using the init-uv container and its own image. Set it to false when<br />the OpenClaw image already has uv or the agent does not need it. A copy<br />from an earlier start stays on the data volume. Python installs its own<br />copy either way. Defaults to true. |  | Optional: \{\} <br /> |
+| `pip` _boolean_ | Pip controls whether every pod start makes sure that pip is installed for<br />the python3 of the OpenClaw image. Set it to false when the image already<br />has pip or the agent does not need it. An earlier installation stays on the<br />data volume. Defaults to true. |  | Optional: \{\} <br /> |
 | `uvImage` _[UVImageSpec](#uvimagespec)_ | UVImage configures the uv bootstrap image used by the built-in init-uv<br />and init-python containers. |  | Optional: \{\} <br /> |
 
 
