@@ -286,7 +286,7 @@ $(ENVTEST): $(LOCALBIN)
 .PHONY: golangci-lint
 golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
 $(GOLANGCI_LINT): | $(LOCALBIN)
-	# Use official binaries built with a supported Go toolchain, including on Go 1.25.
+	# Use official binaries built with a supported Go toolchain, including on Go 1.26.
 	# The versioned directory avoids reusing an incompatible cached v1 binary.
 	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/$(GOLANGCI_LINT_VERSION)/install.sh | sh -s -- -b "$(dir $(GOLANGCI_LINT))" $(GOLANGCI_LINT_VERSION)
 

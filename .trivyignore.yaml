@@ -1,0 +1,9 @@
+# Findings that do not fail the "Security Scan" CI job. Each entry needs the
+# evidence that the vulnerable code is not reachable in the operator, and the
+# date on which the finding fails the job again:
+#
+# vulnerabilities:
+#   - id: CVE-2026-0000
+#     statement: govulncheck finds no path from cmd/main.go to the package.
+#     expired_at: 2027-01-31
+vulnerabilities: []

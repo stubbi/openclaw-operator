@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 env:
-  GO_VERSION: '1.27.4'
+  GO_VERSION: '1.27.5'
   REGISTRY: ghcr.io
 
 jobs:
@@ -18,10 +18,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - go-version: '1.25'
-            toolchain: Go 1.25 compatibility
-          - go-version: '1.27.4'
-            toolchain: Go 1.27.4
+          - go-version: '1.26'
+            toolchain: Go 1.26 compatibility
+          - go-version: '1.27.5'
+            toolchain: Go 1.27.5
     steps:
       - uses: actions/checkout@v4
 
@@ -176,10 +176,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - go-version: '1.25'
-            toolchain: Go 1.25 compatibility
-          - go-version: '1.27.4'
-            toolchain: Go 1.27.4
+          - go-version: '1.26'
+            toolchain: Go 1.26 compatibility
+          - go-version: '1.27.5'
+            toolchain: Go 1.27.5
     steps:
       - uses: actions/checkout@v4
 
@@ -233,7 +233,11 @@ jobs:
         with:
           scan-type: 'fs'
           scan-ref: '.'
-          severity: 'CRITICAL,HIGH'
+          # Fails on any HIGH or CRITICAL finding.
+          trivy-config: trivy.yaml
+
+      - name: Verify that HIGH and CRITICAL findings fail the scan
+        run: bash hack/test-security-scan.sh
 
   build:
     name: Build

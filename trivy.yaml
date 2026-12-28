@@ -1,0 +1,8 @@
+# Policy of the "Security Scan" CI job: any known HIGH or CRITICAL finding fails
+# it. hack/test-security-scan.sh checks that it does. To accept a finding for a
+# limited time, add it to .trivyignore.yaml.
+severity:
+  - HIGH
+  - CRITICAL
+exit-code: 1
+ignorefile: .trivyignore.yaml
