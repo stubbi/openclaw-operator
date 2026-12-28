@@ -477,6 +477,7 @@ spec:
   install:
     strategy: deployment
     spec:
+      # The rules of config/rbac/role.yaml.
       clusterPermissions:
         - serviceAccountName: openclaw-operator-controller-manager
           rules:
@@ -505,7 +506,19 @@ spec:
             - apiGroups:
                 - ""
               resources:
-                - secrets
+                - namespaces
+              verbs:
+                - get
+            - apiGroups:
+                - ""
+              resources:
+                - nodes
+              verbs:
+                - list
+            - apiGroups:
+                - ""
+              resources:
+                - pods
               verbs:
                 - get
                 - list
@@ -513,15 +526,14 @@ spec:
             - apiGroups:
                 - ""
               resources:
-                - pods
+                - secrets
               verbs:
-                - list
-            - apiGroups:
-                - ""
-              resources:
-                - namespaces
-              verbs:
+                - create
                 - get
+                - list
+                - patch
+                - update
+                - watch
             - apiGroups:
                 - apps
               resources:
@@ -544,6 +556,30 @@ spec:
                 - update
                 - watch
             - apiGroups:
+                - autoscaling
+              resources:
+                - horizontalpodautoscalers
+              verbs:
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
+            - apiGroups:
+                - batch
+              resources:
+                - cronjobs
+              verbs:
+                - create
+                - delete
+                - get
+                - list
+                - patch
+                - update
+                - watch
+            - apiGroups:
                 - batch
               resources:
                 - jobs
@@ -555,9 +591,9 @@ spec:
                 - patch
                 - watch
             - apiGroups:
-                - monitoring.coreos.com
+                - gateway.networking.k8s.io
               resources:
-                - servicemonitors
+                - httproutes
               verbs:
                 - create
                 - delete
@@ -567,9 +603,10 @@ spec:
                 - update
                 - watch
             - apiGroups:
-                - gateway.networking.k8s.io
+                - monitoring.coreos.com
               resources:
-                - httproutes
+                - prometheusrules
+                - servicemonitors
               verbs:
                 - create
                 - delete
@@ -594,7 +631,16 @@ spec:
             - apiGroups:
                 - openclaw.rocks
               resources:
+                - openclawclusterdefaults
+              verbs:
+                - get
+                - list
+                - watch
+            - apiGroups:
+                - openclaw.rocks
+              resources:
                 - openclawinstances
+                - openclawselfconfigs
               verbs:
                 - create
                 - delete
@@ -607,12 +653,14 @@ spec:
                 - openclaw.rocks
               resources:
                 - openclawinstances/finalizers
+                - openclawselfconfigs/finalizers
               verbs:
                 - update
             - apiGroups:
                 - openclaw.rocks
               resources:
                 - openclawinstances/status
+                - openclawselfconfigs/status
               verbs:
                 - get
                 - patch
@@ -642,7 +690,10 @@ spec:
                 - patch
                 - update
                 - watch
-            # Leader election
+      # The rules of config/rbac/leader_election_role.yaml.
+      permissions:
+        - serviceAccountName: openclaw-operator-controller-manager
+          rules:
             - apiGroups:
                 - ""
               resources:
@@ -667,6 +718,13 @@ spec:
                 - update
                 - patch
                 - delete
+            - apiGroups:
+                - ""
+              resources:
+                - events
+              verbs:
+                - create
+                - patch
       deployments:
         - name: openclaw-operator-controller-manager
           spec:
@@ -695,6 +753,11 @@ spec:
                     args:
                       - --leader-elect
                       - --health-probe-bind-address=:8081
+                    env:
+                      - name: POD_NAMESPACE
+                        valueFrom:
+                          fieldRef:
+                            fieldPath: metadata.namespace
                     securityContext:
                       allowPrivilegeEscalation: false
                       capabilities:
