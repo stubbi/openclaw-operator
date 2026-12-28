@@ -108,6 +108,9 @@ jobs:
       - name: Check Helm chart CRD templates match generated CRDs
         run: bash hack/sync-chart-crds.sh --check
 
+      - name: Check OLM bundle CRDs match generated CRDs
+        run: bash hack/sync-bundle-crds.sh --check
+
   helm-cluster-rbac:
     name: Helm Cluster RBAC
     runs-on: ubuntu-latest
@@ -391,6 +394,17 @@ jobs:
 
       - name: Run scorecard tests
         run: make scorecard BUNDLE_DIR=release-bundle
+
+      # A second, empty cluster: here the operator gets its CRDs and permissions
+      # only from the bundle, as with OLM.
+      - name: Start the operator from the release bundle
+        env:
+          KUBECONFIG: ${{ runner.temp }}/bundle-kubeconfig
+          IMG: ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}:e2e
+        run: |
+          kind create cluster --name bundle-test
+          kind load docker-image "${IMG}" --name bundle-test
+          python3 hack/bundle_smoke_test.py release-bundle "${IMG}"
 
       - name: Dump operator logs
         if: failure()
