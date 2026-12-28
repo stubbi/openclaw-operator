@@ -360,16 +360,16 @@ jobs:
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 
-      - name: Install operator-sdk
+      # The scorecard reads the bundle files only. It does not pull the
+      # operator image, so the version does not have to be published yet.
+      - name: Prepare release bundle
         run: |
-          export ARCH=$(case $(uname -m) in x86_64) echo -n amd64 ;; aarch64) echo -n arm64 ;; *) echo -n $(uname -m) ;; esac)
-          export OS=$(uname | awk '{print tolower($0)}')
-          curl -sSLo /usr/local/bin/operator-sdk "https://github.com/operator-framework/operator-sdk/releases/download/v1.38.0/operator-sdk_${OS}_${ARCH}"
-          chmod +x /usr/local/bin/operator-sdk
-          operator-sdk version
+          VERSION="$(jq -er '."."' .release-please-manifest.json)"
+          bash hack/prepare-release-bundle.sh "${VERSION}" \
+            "ghcr.io/paperclipinc/openclaw-operator:v${VERSION}" release-bundle
 
       - name: Run scorecard tests
-        run: operator-sdk scorecard bundle --wait-time 120s || true
+        run: make scorecard BUNDLE_DIR=release-bundle
 
       - name: Dump operator logs
         if: failure()

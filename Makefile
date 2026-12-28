@@ -77,9 +77,13 @@ test-e2e: ## Run end-to-end tests.
 # multi-minute pod-readiness waits these tests legitimately need.
 	go test ./test/e2e/... -v -count=1 -timeout 30m
 
+# The bundle to check. A prepared release bundle has no scorecard configuration
+# of its own, so the one from the source bundle is always used.
+BUNDLE_DIR ?= bundle
+
 .PHONY: scorecard
-scorecard: operator-sdk ## Run operator-sdk scorecard tests.
-	$(OPERATOR_SDK) scorecard bundle --wait-time 120s
+scorecard: operator-sdk ## Run operator-sdk scorecard tests on BUNDLE_DIR.
+	$(OPERATOR_SDK) scorecard "$(BUNDLE_DIR)" --config bundle/tests/scorecard/config.yaml --wait-time 120s
 
 .PHONY: bench
 bench: ## Run benchmarks for resource builders.
@@ -293,7 +297,7 @@ $(OPERATOR_SDK): $(LOCALBIN)
 	set -e; \
 	OS=$$(go env GOOS); ARCH=$$(go env GOARCH); \
 	echo "Downloading operator-sdk $(OPERATOR_SDK_VERSION)"; \
-	curl -sSLo $(OPERATOR_SDK) "https://github.com/operator-framework/operator-sdk/releases/download/$(OPERATOR_SDK_VERSION)/operator-sdk_$${OS}_$${ARCH}"; \
+	curl -fsSLo $(OPERATOR_SDK) "https://github.com/operator-framework/operator-sdk/releases/download/$(OPERATOR_SDK_VERSION)/operator-sdk_$${OS}_$${ARCH}"; \
 	chmod +x $(OPERATOR_SDK); \
 	}
 

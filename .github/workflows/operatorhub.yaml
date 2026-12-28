@@ -52,24 +52,18 @@ jobs:
           IMG_REF="${IMG}@${DIGEST}"
           echo "Pinning image to: ${IMG_REF}"
 
-          mkdir -p "${BUNDLE_DIR}/manifests" "${BUNDLE_DIR}/metadata"
+          bash hack/prepare-release-bundle.sh "${VERSION}" "${IMG_REF}" "${BUNDLE_DIR}"
 
-          # Copy and version the CSV. The operator image is rewritten to the
-          # pinned IMG_REF in both spec.install (deployment) and spec.relatedImages.
-          sed -E \
-            -e "s/openclaw-operator\.v[0-9]+\.[0-9]+\.[0-9]+/openclaw-operator.v${VERSION}/g" \
-            -e "s|ghcr.io/paperclipinc/openclaw-operator:v[0-9]+\.[0-9]+\.[0-9]+|${IMG_REF}|g" \
-            -e "s/createdAt: .*/createdAt: \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"/" \
-            -e "s/^  version: [0-9]+\.[0-9]+\.[0-9]+/  version: ${VERSION}/" \
-            bundle/manifests/openclaw-operator.v*.clusterserviceversion.yaml \
-            > "${BUNDLE_DIR}/manifests/openclaw-operator.v${VERSION}.clusterserviceversion.yaml"
+      # The submission below runs only when every scorecard test passes.
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: scorecard
 
-          # Copy CRDs and metadata as-is (all owned CRDs, not just one)
-          cp bundle/manifests/openclaw.rocks_*.yaml "${BUNDLE_DIR}/manifests/"
-          cp bundle/metadata/annotations.yaml "${BUNDLE_DIR}/metadata/"
-
-          echo "Bundle prepared at ${BUNDLE_DIR}:"
-          find "${BUNDLE_DIR}" -type f
+      - name: Run scorecard tests
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          make scorecard BUNDLE_DIR="submission/operators/openclaw-operator/${VERSION}"
 
       - name: Fork and submit to community-operators
         env:
@@ -184,24 +178,18 @@ jobs:
           IMG_REF="${IMG}@${DIGEST}"
           echo "Pinning image to: ${IMG_REF}"
 
-          mkdir -p "${BUNDLE_DIR}/manifests" "${BUNDLE_DIR}/metadata"
+          bash hack/prepare-release-bundle.sh "${VERSION}" "${IMG_REF}" "${BUNDLE_DIR}"
 
-          # Copy and version the CSV. The operator image is rewritten to the
-          # pinned IMG_REF in both spec.install (deployment) and spec.relatedImages.
-          sed -E \
-            -e "s/openclaw-operator\.v[0-9]+\.[0-9]+\.[0-9]+/openclaw-operator.v${VERSION}/g" \
-            -e "s|ghcr.io/paperclipinc/openclaw-operator:v[0-9]+\.[0-9]+\.[0-9]+|${IMG_REF}|g" \
-            -e "s/createdAt: .*/createdAt: \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"/" \
-            -e "s/^  version: [0-9]+\.[0-9]+\.[0-9]+/  version: ${VERSION}/" \
-            bundle/manifests/openclaw-operator.v*.clusterserviceversion.yaml \
-            > "${BUNDLE_DIR}/manifests/openclaw-operator.v${VERSION}.clusterserviceversion.yaml"
+      # The submission below runs only when every scorecard test passes.
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: scorecard
 
-          # Copy CRDs and metadata as-is (all owned CRDs, not just one)
-          cp bundle/manifests/openclaw.rocks_*.yaml "${BUNDLE_DIR}/manifests/"
-          cp bundle/metadata/annotations.yaml "${BUNDLE_DIR}/metadata/"
-
-          echo "Bundle prepared at ${BUNDLE_DIR}:"
-          find "${BUNDLE_DIR}" -type f
+      - name: Run scorecard tests
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          make scorecard BUNDLE_DIR="submission/operators/openclaw-operator/${VERSION}"
 
       - name: Fork and submit to community-operators-prod
         env:

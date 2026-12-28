@@ -1,4 +1,4 @@
-"""Execute both catalog preparation blocks without publishing anything."""
+"""Execute the catalog preparation and scorecard steps without publishing anything."""
 
 import os
 from pathlib import Path
@@ -19,7 +19,10 @@ class CatalogPreparationTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        shutil.copytree(ROOT / "bundle", self.root / "bundle")
+        for name in ["bundle", "hack"]:
+            shutil.copytree(ROOT / name, self.root / name)
+        for name in ["Makefile", ".release-please-manifest.json"]:
+            shutil.copy(ROOT / name, self.root / name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.requests = self.root / "requests"
@@ -31,6 +34,8 @@ class CatalogPreparationTest(unittest.TestCase):
             "DOCKER_STATUS": "0",
             "GITHUB_OUTPUT": str(self.root / "outputs"),
             "KUBECONFIG": "/dev/null",
+            "OPERATOR_SDK": str(self.bin / "operator-sdk"),
+            "SCORECARD_STATUS": "0",
         }
         self.command("docker", '''printf "%s\\n" "$*" >> "$REQUESTS"
 if [ "${DOCKER_MANIFEST+x}" = x ]; then
@@ -43,22 +48,31 @@ else
 fi
 exit "$DOCKER_STATUS"
 ''')
+        self.command("operator-sdk", '''printf "%s\\n" "$*" >> "$REQUESTS"
+exit "$SCORECARD_STATUS"
+''')
 
     def command(self, name, body):
         path = self.bin / name
         path.write_text("#!/bin/sh\nset -eu\n" + body)
         path.chmod(0o755)
 
-    def prepare(self, job, tag):
-        shutil.rmtree(self.root / "submission", ignore_errors=True)
-        (self.root / "outputs").unlink(missing_ok=True)
-        self.requests.unlink(missing_ok=True)
-        workflow = yaml.safe_load((ROOT / ".github/workflows/operatorhub.yaml").read_text())
-        step = next(s for s in workflow["jobs"][job]["steps"] if s.get("name") == "Prepare bundle")
+    def steps(self, workflow, job):
+        path = ROOT / ".github/workflows" / workflow
+        return yaml.safe_load(path.read_text())["jobs"][job]["steps"]
+
+    def run_step(self, workflow, job, name, tag="v0.40.0"):
+        step = next(s for s in self.steps(workflow, job) if s.get("name") == name)
         script = step["run"].replace("${{ steps.version.outputs.version }}", tag.removeprefix("v"))
         script = script.replace("${{ steps.version.outputs.tag }}", tag)
         return subprocess.run(["bash", "-e", "-c", script], cwd=self.root,
                               env=self.env, capture_output=True, text=True)
+
+    def prepare(self, job, tag):
+        shutil.rmtree(self.root / "submission", ignore_errors=True)
+        (self.root / "outputs").unlink(missing_ok=True)
+        self.requests.unlink(missing_ok=True)
+        return self.run_step("operatorhub.yaml", job, "Prepare bundle", tag)
 
     def test_each_catalog_pins_all_csv_image_references(self):
         tag = "v0.40.0"
@@ -98,6 +112,36 @@ exit "$DOCKER_STATUS"
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertFalse((self.root / "submission").exists())
                     self.assertFalse((self.root / "outputs").exists())
+
+    def check_scorecard_step(self, workflow, job, bundle):
+        """The step checks the prepared bundle and fails when the scorecard does."""
+        name = "Run scorecard tests"
+        step = next(s for s in self.steps(workflow, job) if s.get("name") == name)
+        self.assertNotIn("continue-on-error", step)
+        self.assertNotIn("if", step)
+        self.assertEqual(len(list((self.root / bundle / "manifests").glob("*.clusterserviceversion.yaml"))), 1)
+        for status in ["0", "1"]:
+            with self.subTest(workflow=workflow, job=job, status=status):
+                self.requests.unlink(missing_ok=True)
+                self.env["SCORECARD_STATUS"] = status
+                result = self.run_step(workflow, job, name)
+                self.assertEqual(result.returncode == 0, status == "0", result.stdout + result.stderr)
+                self.assertIn(f"scorecard {bundle} ", self.requests.read_text())
+
+    def test_failed_scorecard_stops_each_catalog_submission(self):
+        for job in ["submit", "submit-redhat"]:
+            self.assertEqual(self.prepare(job, "v0.40.0").returncode, 0)
+            self.check_scorecard_step("operatorhub.yaml", job, "submission/operators/openclaw-operator/0.40.0")
+            steps = self.steps("operatorhub.yaml", job)
+            names = [s.get("name", "") for s in steps]
+            self.assertTrue(names[-1].startswith("Fork and submit"), names)
+            self.assertLess(names.index("Prepare bundle"), names.index("Run scorecard tests"))
+            self.assertNotIn("if", steps[-1])
+
+    def test_failed_scorecard_fails_ci(self):
+        result = self.run_step("ci.yaml", "e2e", "Prepare release bundle")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.check_scorecard_step("ci.yaml", "e2e", "release-bundle")
 
 
 if __name__ == "__main__":

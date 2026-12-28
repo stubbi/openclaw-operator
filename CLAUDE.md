@@ -202,7 +202,7 @@ Automated via release-please + GoReleaser:
 4. The tag triggers `release.yaml`: GoReleaser builds binaries + multi-arch Docker images (draft release)
 5. Cosign signs images, SBOM is generated and attested
 6. SBOM uploaded to draft release, then release is published (using PAT)
-7. Published release triggers `operatorhub.yaml`: auto-submits bundle PR to `k8s-operatorhub/community-operators`
+7. Published release triggers `operatorhub.yaml`: runs the OLM scorecard on the prepared bundle and, if it passes, auto-submits bundle PR to `k8s-operatorhub/community-operators`
 8. Helm chart is packaged and pushed to `oci://ghcr.io/paperclipinc/charts`
 
 **Key config files:**
