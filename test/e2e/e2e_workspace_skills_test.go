@@ -33,8 +33,7 @@ import (
 )
 
 var _ = Describe("Additional Workspace Skills", func() {
-	// Reuses the test skill pack at test/testdata/skill-packs/test-skill/,
-	// resolved from GitHub via the branch ref in E2E_SKILL_PACK_REF (#568).
+	// Reuses the test skill pack, see testSkillPack (#568).
 
 	Context("When an additional workspace declares a pack: skill", func() {
 		var namespace string
@@ -46,6 +45,7 @@ var _ = Describe("Additional Workspace Skills", func() {
 		})
 
 		AfterEach(func() {
+			reportFailedInstances(namespace)
 			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
 			_ = k8sClient.Delete(ctx, ns)
 		})
@@ -54,12 +54,6 @@ var _ = Describe("Additional Workspace Skills", func() {
 			if os.Getenv("E2E_SKIP_RESOURCE_VALIDATION") == "true" {
 				Skip("Skipping resource validation in minimal mode")
 			}
-
-			ref := os.Getenv("E2E_SKILL_PACK_REF")
-			if ref == "" {
-				ref = "main"
-			}
-			packRef := "pack:paperclipinc/openclaw-operator/test/testdata/skill-packs/test-skill@" + ref
 
 			instance := &openclawv1alpha1.OpenClawInstance{
 				ObjectMeta: metav1.ObjectMeta{
@@ -78,13 +72,14 @@ var _ = Describe("Additional Workspace Skills", func() {
 						AdditionalWorkspaces: []openclawv1alpha1.AdditionalWorkspace{
 							{
 								Name:   "secondary",
-								Skills: []string{packRef},
+								Skills: []string{testSkillPack()},
 							},
 						},
 					},
 				},
 			}
 			Expect(k8sClient.Create(ctx, instance)).Should(Succeed())
+			waitForSkillPacks(instance)
 
 			statefulSet := &appsv1.StatefulSet{}
 			Eventually(func() error {
@@ -109,8 +104,6 @@ var _ = Describe("Additional Workspace Skills", func() {
 			helloKey := resources.AdditionalWorkspaceCMKey("secondary",
 				resources.SkillPackCMKey("skills/test-skill/scripts/hello.sh"))
 
-			// Pack resolution happens on a later reconcile if GitHub is slow;
-			// wait for the namespaced keys to appear.
 			Eventually(func() map[string]string {
 				_ = k8sClient.Get(ctx, types.NamespacedName{
 					Name:      resources.WorkspaceConfigMapName(instance),

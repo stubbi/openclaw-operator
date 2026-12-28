@@ -20,6 +20,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -586,5 +588,160 @@ func TestResolve_NoCacheFallbackOnFirstFailure(t *testing.T) {
 	_, err := resolver.Resolve(context.Background(), []string{"owner/repo/test"})
 	if err == nil {
 		t.Fatal("expected error when no cache exists and fetch fails")
+	}
+}
+
+// refuse answers like GitHub does when the rate limit is exhausted. The request
+// ID is different on every call.
+func refuse(w http.ResponseWriter, call int) {
+	h := w.Header()
+	h.Set("X-GitHub-Request-Id", fmt.Sprintf("REQ-%d", call))
+	h.Set("X-RateLimit-Limit", "60")
+	h.Set("X-RateLimit-Remaining", "0")
+	h.Set("X-RateLimit-Reset", "1798413133")
+	h.Set("X-RateLimit-Resource", "core")
+	h.Set("Set-Cookie", "session=not-for-the-log")
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write([]byte(`{"message":"API rate limit exceeded for 192.0.2.1."}`))
+}
+
+func TestResolve_PersistentForbidden(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		fallback bool // no skillpack.json, so the repository tree is listed
+		want     string
+	}{
+		{"contents", false, "unexpected status 403 for owner/repo/pack/skillpack.json (GitHub API rate limit exhausted)"},
+		{"tree", true, "unexpected status 403 for tree owner/repo@abc123 (GitHub API rate limit exhausted)"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.fallback && strings.HasSuffix(r.URL.Path, "/skillpack.json") {
+					http.NotFound(w, r)
+					return
+				}
+				calls++
+				refuse(w, calls)
+			}))
+			defer server.Close()
+			resolver := newTestResolver(server, "")
+
+			var texts []string
+			for attempt := 1; attempt <= 2; attempt++ {
+				_, err := resolver.Resolve(context.Background(), []string{"owner/repo/pack@abc123"})
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				texts = append(texts, err.Error())
+				want := map[string]string{
+					"X-GitHub-Request-Id":   fmt.Sprintf("REQ-%d", attempt),
+					"X-RateLimit-Limit":     "60",
+					"X-RateLimit-Remaining": "0",
+					"X-RateLimit-Reset":     "1798413133",
+					"X-RateLimit-Resource":  "core",
+					"message":               "API rate limit exceeded for 192.0.2.1.",
+				}
+				if got := ErrorResponse(err); !maps.Equal(got, want) {
+					t.Errorf("attempt %d: response details %v, want %v", attempt, got, want)
+				}
+			}
+			if !strings.Contains(texts[0], tt.want) {
+				t.Errorf("error %q does not contain %q", texts[0], tt.want)
+			}
+			// The text goes into a status condition: see apiError.Error.
+			if texts[0] != texts[1] {
+				t.Errorf("the error text changed between attempts: %q, then %q", texts[0], texts[1])
+			}
+		})
+	}
+}
+
+func TestResolve_RetryLater(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	_, err := newTestResolver(server, "").Resolve(context.Background(), []string{"owner/repo/pack"})
+	if err == nil || !strings.HasSuffix(err.Error(), "unexpected status 429 for owner/repo/pack/skillpack.json (GitHub asks to retry later)") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if got := ErrorResponse(err)["Retry-After"]; got != "60" {
+		t.Errorf("Retry-After = %q, want 60", got)
+	}
+}
+
+func TestResolve_ErrorResponseIsSanitized(t *testing.T) {
+	const token = "ghp_test_token_123"
+	message := ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A misbehaving proxy that repeats the credentials it was sent.
+		w.Header().Set("X-GitHub-Request-Id", r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(message))
+	}))
+	defer server.Close()
+	resolver := newTestResolver(server, token)
+
+	for _, tt := range []struct {
+		name, body, want string
+	}{
+		{"token", `{"message":"denied for ` + token + `"}`, "denied for [redacted]"},
+		{"token across the length limit", `{"message":"` + strings.Repeat("x", maxErrorValueRunes-5) + token + `"}`,
+			strings.Repeat("x", maxErrorValueRunes-5) + "[reda..."},
+		{"control characters", `{"message":"one\ntwo\u001b[31m three"}`, "one two [31m three"},
+		{"long message", `{"message":"` + strings.Repeat("y", 1000) + `"}`, strings.Repeat("y", maxErrorValueRunes) + "..."},
+		{"oversized body", `{"message":"` + strings.Repeat("z", 10*maxErrorBodyBytes) + `"}`, ""},
+		{"not JSON", "<html>" + token + "</html>", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			message = tt.body
+			_, err := resolver.Resolve(context.Background(), []string{"owner/repo/pack"})
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			response := ErrorResponse(err)
+			if response["message"] != tt.want {
+				t.Errorf("message = %q, want %q", response["message"], tt.want)
+			}
+			if response["X-GitHub-Request-Id"] != "Bearer [redacted]" {
+				t.Errorf("request ID = %q", response["X-GitHub-Request-Id"])
+			}
+			if text := fmt.Sprint(err, response); strings.Contains(text, token) {
+				t.Errorf("the token is in %q", text)
+			}
+		})
+	}
+}
+
+func TestResolve_DelayedSuccess(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		switch {
+		case calls <= 2:
+			refuse(w, calls)
+		case strings.HasSuffix(r.URL.Path, "/skillpack.json"):
+			_, _ = w.Write([]byte(ghFile(`{"files": {"skills/pack/SKILL.md": "SKILL.md"}}`)))
+		default:
+			_, _ = w.Write([]byte(ghFile("content")))
+		}
+	}))
+	defer server.Close()
+	resolver := newTestResolver(server, "")
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, err := resolver.Resolve(context.Background(), []string{"owner/repo/pack"}); err == nil {
+			t.Fatalf("attempt %d: expected an error", attempt)
+		}
+	}
+	resolved, err := resolver.Resolve(context.Background(), []string{"owner/repo/pack"})
+	if err != nil {
+		t.Fatalf("a failed attempt must not be remembered: %v", err)
+	}
+	if got := resolved.Files[resources.SkillPackCMKey("skills/pack/SKILL.md")]; got != "content" {
+		t.Errorf("SKILL.md = %q, want %q", got, "content")
 	}
 }
