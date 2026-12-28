@@ -676,16 +676,16 @@ func buildInitContainers(instance *openclawv1alpha1.OpenClawInstance, externalWo
 
 	// uv + pip init containers:
 	// - init-uv: copies uv binary so agents can "uv tool install" CLI tools
+	//   (unless spec.runtimeDeps.uv is false)
 	// - init-pip-plugin-runtime-deps: one container in the OpenClaw image that
 	//   first bootstraps pip via ensurepip so agents can "pip install <pkg>"
 	//   (PIP_USER=1 makes pip write to the writable ~/.local/ PVC subpath),
 	//   then points bundled-plugin imports of "openclaw" at the current
 	//   container image so version upgrades don't crash loop (#462).
-	initContainers = append(
-		initContainers,
-		buildUvInitContainer(instance),
-		buildPipPluginRuntimeDepsInitContainer(instance),
-	)
+	if IsUVInstallEnabled(instance) {
+		initContainers = append(initContainers, buildUvInitContainer(instance))
+	}
+	initContainers = append(initContainers, buildPipPluginRuntimeDepsInitContainer(instance))
 
 	// Runtime dependency init containers (run before skills so skills can use pnpm/python)
 	if instance.Spec.RuntimeDeps.Pnpm {
@@ -1807,11 +1807,18 @@ func buildChromiumDataOwnerInitContainer(instance *openclawv1alpha1.OpenClawInst
 		"chromium-data", "/chromium-data", "chromium profile volume root", ChromiumUID, gid)
 }
 
-// uvInitScript is the init-uv shell script. See buildUvInitContainer.
-const uvInitScript = `set -e
+// dataDirsInitScript creates the directories that later containers mount via
+// SubPath and makes credentials/ owner-only. The first init container that
+// writes to the data volume as the pod UID runs it: init-uv, or
+// PipPluginRuntimeDepsInitContainerName when init-uv is disabled. See
+// buildUvInitContainer.
+const dataDirsInitScript = `set -e
 mkdir -p /data/.local/bin /data/.cache /data/.config /data/skills
 [ ! -d /data/credentials ] || find /data/credentials -user "$(id -u)" ! -type l -exec chmod go-rwx {} +
-f=/data/.local/bin/uv
+`
+
+// uvInitScript is the init-uv shell script. See buildUvInitContainer.
+const uvInitScript = dataDirsInitScript + `f=/data/.local/bin/uv
 if [ -L "$f" ]; then
   link=$(readlink "$f")
   # Normalize the link in the gateway's namespace first: .local and
@@ -1942,16 +1949,18 @@ def v(s): return tuple(map(int, s.split(".")))
 sys.exit(sys.version_info < (3, 12) or v(version("pip")) < v(ensurepip.version()))
 `
 
-// pipPluginRuntimeDepsInitScript is the script of the
+// pipInitScript and pluginRuntimeDepsInitScript are the two steps of the
 // PipPluginRuntimeDepsInitContainerName init container. See
 // buildPipPluginRuntimeDepsInitContainer.
-const pipPluginRuntimeDepsInitScript = `# Step 1, pip: never fails the pod start.
+const pipInitScript = `# Step 1, pip: never fails the pod start.
 if python3 -c '` + pipUpToDateCheck + `' >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1; then
   echo "pip is already up to date, skipping ensurepip"
 else
   python3 -m ensurepip --upgrade --user 2>/dev/null || echo "ensurepip unavailable, skipping"
 fi
-# Step 2, plugin runtime deps: runs on every start and fails it on error.
+`
+
+const pluginRuntimeDepsInitScript = `# Step 2, plugin runtime deps: runs on every start and fails it on error.
 set -e
 mkdir -p /data/plugin-runtime-deps/node_modules
 ln -sfn /app /data/plugin-runtime-deps/node_modules/openclaw`
@@ -2014,11 +2023,23 @@ ln -sfn /app /data/plugin-runtime-deps/node_modules/openclaw`
 // before still starts. When the gateway has a containerSecurityContext.runAsUser,
 // buildInitContainers sets runAsUser and runAsNonRoot from it, as it did for
 // both former containers.
+//
+// With spec.runtimeDeps.uv: false, init-uv is not rendered and this container
+// prepares the data directories first (dataDirsInitScript). With
+// spec.runtimeDeps.pip: false, step 1 is left out.
 func buildPipPluginRuntimeDepsInitContainer(instance *openclawv1alpha1.OpenClawInstance) corev1.Container {
+	script := pluginRuntimeDepsInitScript
+	if IsPipInstallEnabled(instance) {
+		script = pipInitScript + script
+	}
+	if !IsUVInstallEnabled(instance) {
+		script = dataDirsInitScript + script
+	}
+
 	return corev1.Container{
 		Name:                     PipPluginRuntimeDepsInitContainerName,
 		Image:                    GetImage(instance),
-		Command:                  []string{"sh", "-c", pipPluginRuntimeDepsInitScript},
+		Command:                  []string{"sh", "-c", script},
 		ImagePullPolicy:          getPullPolicy(instance),
 		TerminationMessagePath:   corev1.TerminationMessagePathDefault,
 		TerminationMessagePolicy: corev1.TerminationMessageReadFile,

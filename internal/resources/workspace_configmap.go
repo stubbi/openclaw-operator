@@ -67,7 +67,7 @@ func BuildWorkspaceConfigMap(instance *openclawv1alpha1.OpenClawInstance, extern
 	}
 
 	// 1. Operator-injected files (highest priority)
-	files["ENVIRONMENT.md"] = EnvironmentSkillContent
+	files["ENVIRONMENT.md"] = environmentSkillContent(instance)
 
 	// BOOTSTRAP.md is opt-out via spec.workspace.bootstrap.enabled=false.
 	// Skipping injection also skips the init-script re-copy, so agents that
@@ -113,7 +113,7 @@ func BuildWorkspaceConfigMap(instance *openclawv1alpha1.OpenClawInstance, extern
 			}
 
 			// 1. ENVIRONMENT.md only (no BOOTSTRAP.md for secondary agents)
-			files[AdditionalWorkspaceCMKey(ws.Name, "ENVIRONMENT.md")] = EnvironmentSkillContent
+			files[AdditionalWorkspaceCMKey(ws.Name, "ENVIRONMENT.md")] = environmentSkillContent(instance)
 		}
 	}
 

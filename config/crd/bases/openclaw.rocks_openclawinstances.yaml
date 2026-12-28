@@ -6168,6 +6168,13 @@ spec:
                   RuntimeDeps configures built-in init containers that install runtime
                   dependencies (pnpm, Python) for MCP servers and skills.
                 properties:
+                  pip:
+                    description: |-
+                      Pip controls whether every pod start makes sure that pip is installed for
+                      the python3 of the OpenClaw image. Set it to false when the image already
+                      has pip or the agent does not need it. An earlier installation stays on the
+                      data volume. Defaults to true.
+                    type: boolean
                   pnpm:
                     description: Pnpm installs pnpm via corepack for npm-based MCP
                       servers and skills.
@@ -6175,6 +6182,14 @@ spec:
                   python:
                     description: Python installs Python 3.12 and uv for Python-based
                       MCP servers and skills.
+                    type: boolean
+                  uv:
+                    description: |-
+                      UV controls whether every pod start makes sure that ~/.local/bin/uv
+                      exists, using the init-uv container and its own image. Set it to false when
+                      the OpenClaw image already has uv or the agent does not need it. A copy
+                      from an earlier start stays on the data volume. Python installs its own
+                      copy either way. Defaults to true.
                     type: boolean
                   uvImage:
                     description: |-

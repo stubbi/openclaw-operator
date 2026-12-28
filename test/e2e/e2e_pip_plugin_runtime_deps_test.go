@@ -45,7 +45,9 @@ import (
 // twice on the same volume with a stale link in between, for the default
 // identity and custom UIDs, and once with a symlink step that cannot succeed;
 // and in an operator-managed instance that starts twice on the same PVC and
-// has to become Ready both times.
+// has to become Ready both times. Both the probe pods and the instance also
+// run with spec.runtimeDeps.uv and pip set to false: init-uv is gone then and
+// the container prepares the data directories instead.
 
 const pipPluginDepsLink = "/data/plugin-runtime-deps/node_modules/openclaw"
 
@@ -182,9 +184,13 @@ var _ = Describe("init-pip-plugin-runtime-deps (#666)", func() {
 		}
 	}
 
+	noBootstraps := openclawv1alpha1.RuntimeDepsSpec{UV: resources.Ptr(false), Pip: resources.Ptr(false)}
+
 	DescribeTable("Should run on a fresh and on a reused volume and refresh the link on both starts",
-		func(podSpec *openclawv1alpha1.PodSecurityContextSpec, containerSpec *openclawv1alpha1.ContainerSecurityContextSpec) {
+		func(podSpec *openclawv1alpha1.PodSecurityContextSpec, containerSpec *openclawv1alpha1.ContainerSecurityContextSpec, deps openclawv1alpha1.RuntimeDepsSpec) {
 			instance := newInstance("pip-probe")
+			instance.Spec.RuntimeDeps = deps
+			bootstraps := resources.IsPipInstallEnabled(instance)
 			instance.Spec.Security.PodSecurityContext = podSpec
 			instance.Spec.Security.ContainerSecurityContext = containerSpec
 			helper, podSC, tmp := renderPipPluginRuntimeDeps(instance)
@@ -199,14 +205,23 @@ var _ = Describe("init-pip-plugin-runtime-deps (#666)", func() {
 			first.Name = "first-start"
 			second := helper.DeepCopy()
 			second.Name = "second-start"
-			// What an earlier image would leave behind on the volume.
+			// What an earlier image would leave behind on the volume, and a
+			// credentials file that others can read.
 			stale := busyboxStep("stale-link",
-				"ln -sfn /previous-image/app "+pipPluginDepsLink+" && readlink "+pipPluginDepsLink, helper)
-			verify := busyboxStep("verify", fmt.Sprintf(`set -eu
+				"ln -sfn /previous-image/app "+pipPluginDepsLink+" && readlink "+pipPluginDepsLink+
+					" && mkdir -p /data/credentials && echo '{}' > /data/credentials/file && chmod 0644 /data/credentials/file", helper)
+			script := fmt.Sprintf(`set -eu
 test "$(readlink %[1]s)" = /app
 test "$(stat -c %%u %[1]s)" = "%[2]d"
 test "$(stat -c %%u /data/plugin-runtime-deps)" = "%[2]d"
-echo "link -> $(readlink %[1]s), owner $(stat -c %%u %[1]s)"`, pipPluginDepsLink, *wantUID), helper)
+echo "link -> $(readlink %[1]s), owner $(stat -c %%u %[1]s)"`, pipPluginDepsLink, *wantUID)
+			if !bootstraps {
+				script += fmt.Sprintf(`
+for dir in .local/bin .cache .config skills; do test "$(stat -c %%u /data/$dir)" = "%d"; done
+test "$(stat -c %%a /data/credentials/file)" = 600
+echo "data directories and credentials prepared"`, *wantUID)
+			}
+			verify := busyboxStep("verify", script, helper)
 
 			enforceRestricted(namespace)
 			probe := pipProbePod(namespace, podSC, tmp, []corev1.Container{*first, stale, *second}, &verify)
@@ -227,13 +242,15 @@ echo "link -> $(readlink %[1]s), owner $(stat -c %%u %[1]s)"`, pipPluginDepsLink
 			for _, name := range []string{"first-start", "second-start"} {
 				log := containerLog(namespace, probe.Name, name)
 				GinkgoWriter.Printf("%s (%s):\n%s\n", name, pipStepOutcome(log), log)
-				Expect(pipStepOutcome(log)).NotTo(BeEmpty(), "%s: no output of the pip step", name)
+				Expect(pipStepOutcome(log) != "").To(Equal(bootstraps), "%s: output of the pip step: %q", name, log)
 			}
 			GinkgoWriter.Print(containerLog(namespace, probe.Name, "verify"))
 		},
-		Entry("with the default identity", nil, nil),
-		Entry("with a custom pod UID", &openclawv1alpha1.PodSecurityContextSpec{RunAsUser: resources.Ptr(int64(1500)), RunAsGroup: resources.Ptr(int64(1500))}, nil),
-		Entry("with a custom gateway UID", nil, &openclawv1alpha1.ContainerSecurityContextSpec{RunAsUser: resources.Ptr(int64(2000))}),
+		Entry("with the default identity", nil, nil, openclawv1alpha1.RuntimeDepsSpec{}),
+		Entry("with a custom pod UID", &openclawv1alpha1.PodSecurityContextSpec{RunAsUser: resources.Ptr(int64(1500)), RunAsGroup: resources.Ptr(int64(1500))}, nil, openclawv1alpha1.RuntimeDepsSpec{}),
+		Entry("with a custom gateway UID", nil, &openclawv1alpha1.ContainerSecurityContextSpec{RunAsUser: resources.Ptr(int64(2000))}, openclawv1alpha1.RuntimeDepsSpec{}),
+		Entry("with the default identity, without uv and pip", nil, nil, noBootstraps),
+		Entry("with a custom gateway UID, without uv and pip", nil, &openclawv1alpha1.ContainerSecurityContextSpec{RunAsUser: resources.Ptr(int64(2000))}, noBootstraps),
 	)
 
 	It("Should fail the start when the symlink step fails, after the pip step ran", func() {
@@ -269,8 +286,10 @@ echo "link -> $(readlink %[1]s), owner $(stat -c %%u %[1]s)"`, pipPluginDepsLink
 		Expect(pipStepOutcome(log)).NotTo(BeEmpty(), "the pip step should run before the symlink step")
 	})
 
-	It("Should start an instance twice on the same volume and become Ready both times", func() {
+	DescribeTable("Should start an instance twice on the same volume and become Ready both times", func(deps openclawv1alpha1.RuntimeDepsSpec) {
 		instance := newInstance("pip-plugin-deps")
+		instance.Spec.RuntimeDeps = deps
+		bootstraps := resources.IsPipInstallEnabled(instance)
 		instance.Spec.Storage.Persistence.Size = "1Gi"
 		Expect(k8sClient.Create(ctx, instance)).Should(Succeed())
 		podName := resources.StatefulSetName(instance) + "-0"
@@ -291,9 +310,11 @@ echo "link -> $(readlink %[1]s), owner $(stat -c %%u %[1]s)"`, pipPluginDepsLink
 			}, 10*time.Minute, 5*time.Second).Should(Succeed())
 
 			var helperStatus *corev1.ContainerStatus
+			hasUV := false
 			for i := range pod.Status.InitContainerStatuses {
 				cs := &pod.Status.InitContainerStatuses[i]
 				Expect(cs.Name).NotTo(BeElementOf("init-pip", "init-plugin-runtime-deps"))
+				hasUV = hasUV || cs.Name == "init-uv"
 				if cs.Name == resources.PipPluginRuntimeDepsInitContainerName {
 					helperStatus = cs
 				}
@@ -301,6 +322,7 @@ echo "link -> $(readlink %[1]s), owner $(stat -c %%u %[1]s)"`, pipPluginDepsLink
 			Expect(helperStatus).NotTo(BeNil())
 			Expect(helperStatus.State.Terminated).NotTo(BeNil())
 			Expect(helperStatus.State.Terminated.ExitCode).To(BeZero())
+			Expect(hasUV).To(Equal(bootstraps), "init-uv in the pod")
 
 			out, err := kubectlExec(namespace, podName, "readlink", "/home/openclaw/.openclaw/plugin-runtime-deps/node_modules/openclaw")
 			Expect(err).NotTo(HaveOccurred(), "readlink: %s", out)
@@ -309,7 +331,13 @@ echo "link -> $(readlink %[1]s), owner $(stat -c %%u %[1]s)"`, pipPluginDepsLink
 			log := containerLog(namespace, podName, resources.PipPluginRuntimeDepsInitContainerName)
 			GinkgoWriter.Printf("%s start, pod %s, pip step: %s\n%s\ninit timings:\n%s", label, pod.UID,
 				pipStepOutcome(log), log, initTimings(pod.Status.InitContainerStatuses))
-			Expect(pipStepOutcome(log)).NotTo(BeEmpty(), "no output of the pip step")
+			Expect(pipStepOutcome(log) != "").To(Equal(bootstraps), "output of the pip step: %q", log)
+
+			// The gateway can write to the directories it mounts by subPath.
+			out, err = kubectlExec(namespace, podName, "sh", "-c",
+				"touch ~/.local/bin/.probe ~/.cache/.probe && ls ~/.local/bin")
+			Expect(err).NotTo(HaveOccurred(), "writing to the data directories: %s", out)
+			Expect(strings.Contains(out, "uv")).To(Equal(bootstraps), "~/.local/bin: %s", out)
 			return pod.UID
 		}
 
@@ -319,5 +347,8 @@ echo "link -> $(readlink %[1]s), owner $(stat -c %%u %[1]s)"`, pipPluginDepsLink
 		checkStart("second", firstUID)
 
 		Expect(k8sClient.Delete(ctx, instance)).Should(Succeed())
-	})
+	},
+		Entry("by default", openclawv1alpha1.RuntimeDepsSpec{}),
+		Entry("without uv and pip", noBootstraps),
+	)
 })

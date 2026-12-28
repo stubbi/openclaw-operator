@@ -1895,6 +1895,21 @@ type RuntimeDepsSpec struct {
 	// +optional
 	Python bool `json:"python,omitempty"`
 
+	// UV controls whether every pod start makes sure that ~/.local/bin/uv
+	// exists, using the init-uv container and its own image. Set it to false when
+	// the OpenClaw image already has uv or the agent does not need it. A copy
+	// from an earlier start stays on the data volume. Python installs its own
+	// copy either way. Defaults to true.
+	// +optional
+	UV *bool `json:"uv,omitempty"`
+
+	// Pip controls whether every pod start makes sure that pip is installed for
+	// the python3 of the OpenClaw image. Set it to false when the image already
+	// has pip or the agent does not need it. An earlier installation stays on the
+	// data volume. Defaults to true.
+	// +optional
+	Pip *bool `json:"pip,omitempty"`
+
 	// UVImage configures the uv bootstrap image used by the built-in init-uv
 	// and init-python containers.
 	// +optional

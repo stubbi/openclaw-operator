@@ -576,6 +576,16 @@ func GetGatewayProxyImage(instance *openclawv1alpha1.OpenClawInstance) string {
 	return ApplyRegistryOverride(image, instance.Spec.Registry)
 }
 
+// IsUVInstallEnabled returns true when init-uv installs uv (default: true).
+func IsUVInstallEnabled(instance *openclawv1alpha1.OpenClawInstance) bool {
+	return instance.Spec.RuntimeDeps.UV == nil || *instance.Spec.RuntimeDeps.UV
+}
+
+// IsPipInstallEnabled returns true when pip is bootstrapped (default: true).
+func IsPipInstallEnabled(instance *openclawv1alpha1.OpenClawInstance) bool {
+	return instance.Spec.RuntimeDeps.Pip == nil || *instance.Spec.RuntimeDeps.Pip
+}
+
 // IsGatewayProxyEnabled returns true if the built-in gateway reverse proxy
 // sidecar should be injected. Defaults to true when not explicitly set.
 func IsGatewayProxyEnabled(instance *openclawv1alpha1.OpenClawInstance) bool {

@@ -1119,7 +1119,7 @@ spec:
       # digest: sha256:...  # takes precedence over tag
 ```
 
-`uvImage` controls both the always-present `init-uv` bootstrap and the optional
+`uvImage` controls both the `init-uv` bootstrap and the optional
 `init-python` installer. Omit it to retain the defaults above. Set a digest to
 make the bootstrap image reference immutable. Cluster defaults can provide the
 same block, while an instance-level `uvImage` takes precedence.
@@ -1136,6 +1136,23 @@ ensurepip is skipped when pip already runs under the image's `python3` (Python
 3.12 or later) and is at least as new as the pip that ensurepip would install.
 A missing `python3` or `ensurepip` is not an error; a failed symlink step stops
 the pod start.
+
+If the OpenClaw image already has these tools, or the agent does not need them,
+turn the bootstraps off:
+
+```yaml
+spec:
+  runtimeDeps:
+    uv: false   # no init-uv container, and its image is not pulled
+    pip: false  # skips the pip step of init-pip-plugin-runtime-deps
+```
+
+Both default to `true`. A copy from an earlier start stays on the data volume.
+With `uv: false`, `init-pip-plugin-runtime-deps` creates the data directories and
+restricts `credentials/`, which `init-uv` does otherwise. `python: true` still
+installs uv next to Python. The injected `ENVIRONMENT.md` tells the agent to check
+for a tool that is turned off. Changing either field restarts the pod once, like
+any change of the pod template.
 
 **Upgrade impact:** earlier operator versions ran these two steps as separate
 init containers, `init-pip` and `init-plugin-runtime-deps`. Upgrading the
