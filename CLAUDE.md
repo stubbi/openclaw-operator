@@ -179,7 +179,7 @@ All checks run on every push to main and every PR:
 
 ## Security Practices
 
-- **RBAC:** Use `+kubebuilder:rbac` markers with minimum required verbs. No wildcards.
+- **RBAC:** Use `+kubebuilder:rbac` markers with minimum required verbs. No wildcards. Copy changed rules into the Helm chart and the CSV in `bundle/manifests` (CI enforces both).
 - **Pod security:** Default to Restricted PSS — `runAsNonRoot`, drop `ALL` capabilities, seccomp RuntimeDefault
 - **Secrets:** Operator has `get;list;watch;create;update;patch` on secrets — needed for auto-generating gateway token Secrets (owned by the CR, garbage-collected on deletion)
 - **Images:** Signed with Cosign (keyless OIDC), SBOM attested
