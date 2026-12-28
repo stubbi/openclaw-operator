@@ -16,6 +16,33 @@ limitations under the License.
 
 package resources
 
+import (
+	"strings"
+
+	openclawv1alpha1 "github.com/paperclipinc/openclaw-operator/api/v1alpha1"
+)
+
+const (
+	environmentUVLine  = "uv is pre-installed at ~/.local/bin/uv and already in your PATH.\n"
+	environmentPipLine = "# Install a Python package\n"
+)
+
+// environmentSkillContent returns EnvironmentSkillContent for the instance. A
+// tool whose bootstrap is off can still come from the image or an earlier
+// start, so the agent is told to check for it. Python installs uv as well.
+func environmentSkillContent(instance *openclawv1alpha1.OpenClawInstance) string {
+	content := EnvironmentSkillContent
+	if !IsUVInstallEnabled(instance) && !instance.Spec.RuntimeDeps.Python {
+		content = strings.Replace(content, environmentUVLine,
+			"uv may be missing. Check with `command -v uv` before you use it.\n", 1)
+	}
+	if !IsPipInstallEnabled(instance) {
+		content = strings.Replace(content, environmentPipLine,
+			environmentPipLine+"# pip may be missing. Check with: python3 -m pip --version\n", 1)
+	}
+	return content
+}
+
 // EnvironmentSkillContent is the ENVIRONMENT.md file injected into every
 // workspace. It tells the agent about its runtime environment - writable
 // paths, package installation, and constraints - so it can make the best
@@ -49,14 +76,12 @@ openclaw --version
 
 ## Installing packages
 
-uv is pre-installed at ~/.local/bin/uv and already in your PATH.
-~/.local/bin is in your PATH. All user-level installs persist across restarts.
+` + environmentUVLine + `~/.local/bin is in your PATH. All user-level installs persist across restarts.
 
 ### Python packages
 
 ` + "```" + `bash
-# Install a Python package
-pip install <package-name>
+` + environmentPipLine + `pip install <package-name>
 ` + "```" + `
 
 ### Python CLI tools (isolated)

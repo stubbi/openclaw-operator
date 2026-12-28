@@ -80,7 +80,7 @@ func TestBuildStatefulSet_PipPluginRuntimeDepsContainer(t *testing.T) {
 	if c.ImagePullPolicy != corev1.PullAlways {
 		t.Errorf("imagePullPolicy = %q, want the instance pull policy Always", c.ImagePullPolicy)
 	}
-	if want := []string{"sh", "-c", pipPluginRuntimeDepsInitScript}; !reflect.DeepEqual(c.Command, want) {
+	if want := []string{"sh", "-c", pipInitScript + pluginRuntimeDepsInitScript}; !reflect.DeepEqual(c.Command, want) {
 		t.Errorf("command = %q, want sh -c <script>", c.Command)
 	}
 
@@ -206,7 +206,7 @@ func ptrValue[T any](p *T) any {
 // step tolerates every failure, and the symlink step runs under set -e after
 // it, whatever the pip step did.
 func TestPipPluginRuntimeDepsInitScript_StepOrder(t *testing.T) {
-	s := pipPluginRuntimeDepsInitScript
+	s := pipInitScript + pluginRuntimeDepsInitScript
 	ensurepip := strings.Index(s, `python3 -m ensurepip --upgrade --user 2>/dev/null || echo "ensurepip unavailable, skipping"`)
 	fi := strings.Index(s, "\nfi\n")
 	setE := strings.Index(s, "\nset -e\n")
@@ -283,6 +283,11 @@ esac
 
 func newPipScriptEnv(t *testing.T, withPython bool) *pipScriptEnv {
 	t.Helper()
+	return newPipScriptEnvFor(t, newTestInstance("pip-script"), withPython)
+}
+
+func newPipScriptEnvFor(t *testing.T, instance *openclawv1alpha1.OpenClawInstance, withPython bool) *pipScriptEnv {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("requires a POSIX shell")
 	}
@@ -302,7 +307,7 @@ func newPipScriptEnv(t *testing.T, withPython bool) *pipScriptEnv {
 			t.Fatal(err)
 		}
 	}
-	for _, tool := range []string{"mkdir", "ln", "cat", "rm"} {
+	for _, tool := range []string{"mkdir", "ln", "cat", "rm", "id", "find", "chmod"} {
 		p, lookErr := exec.LookPath(tool)
 		if lookErr != nil {
 			t.Skipf("%s not available", tool)
@@ -317,7 +322,7 @@ func newPipScriptEnv(t *testing.T, withPython bool) *pipScriptEnv {
 		}
 	}
 
-	c := buildPipPluginRuntimeDepsInitContainer(newTestInstance("pip-script"))
+	c := buildPipPluginRuntimeDepsInitContainer(instance)
 	if len(c.Command) != 3 || c.Command[0] != "sh" || c.Command[1] != "-c" {
 		t.Fatalf("unexpected command: %v", c.Command)
 	}
