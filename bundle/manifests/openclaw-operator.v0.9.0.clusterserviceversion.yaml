@@ -264,6 +264,9 @@ spec:
         displayName: OpenClaw Instance
         description: Represents a managed OpenClaw AI agent instance with security, networking, storage, and observability configuration.
         specDescriptors:
+          - path: image
+            displayName: Image
+            description: Image configuration for the OpenClaw container
           - path: image.repository
             displayName: Image Repository
             description: Container image repository for OpenClaw
@@ -274,16 +277,28 @@ spec:
             description: Container image tag
             x-descriptors:
               - "urn:alm:descriptor:com.tectonic.ui:text"
+          - path: config
+            displayName: Configuration
+            description: OpenClaw configuration
+          - path: chromium
+            displayName: Chromium
+            description: Chromium sidecar for browser automation
           - path: chromium.enabled
             displayName: Chromium Sidecar
             description: Enable Chromium browser automation sidecar
             x-descriptors:
               - "urn:alm:descriptor:com.tectonic.ui:booleanSwitch"
+          - path: security
+            displayName: Security
+            description: Security-related configuration
           - path: security.networkPolicy.enabled
             displayName: Network Policy
             description: Enable default-deny NetworkPolicy
             x-descriptors:
               - "urn:alm:descriptor:com.tectonic.ui:booleanSwitch"
+          - path: storage
+            displayName: Storage
+            description: Persistent storage configuration
           - path: storage.persistence.enabled
             displayName: Persistent Storage
             description: Enable persistent volume for agent data
@@ -315,11 +330,17 @@ spec:
             description: Hosts to route traffic for
             x-descriptors:
               - "urn:alm:descriptor:com.tectonic.ui:fieldDependency:networking.ingress.enabled:true"
+          - path: observability
+            displayName: Observability
+            description: Metrics and logging configuration
           - path: observability.serviceMonitor.enabled
             displayName: Prometheus ServiceMonitor
             description: Enable Prometheus ServiceMonitor for metrics scraping
             x-descriptors:
               - "urn:alm:descriptor:com.tectonic.ui:booleanSwitch"
+          - path: autoUpdate
+            displayName: Automatic Updates
+            description: Automatic version updates from the OCI registry
           - path: autoUpdate.enabled
             displayName: Auto Update
             description: Enable automatic version updates from the OCI registry
@@ -424,11 +445,35 @@ spec:
         kind: OpenClawSelfConfig
         displayName: OpenClaw Self Config
         description: Namespaced request that lets an OpenClaw agent propose scoped, operator-gated changes to its own OpenClawInstance (skills, env vars, workspace files, config patch).
+        specDescriptors:
+          - path: instanceRef
+            displayName: Instance
+            description: Name of the OpenClawInstance to change, in the same namespace
+            x-descriptors:
+              - "urn:alm:descriptor:com.tectonic.ui:text"
+          - path: addSkills
+            displayName: Add Skills
+            description: Skills to add to the instance
+        resources:
+          - kind: OpenClawInstance
+            name: openclawinstances.openclaw.rocks
+            version: v1alpha1
       - name: openclawclusterdefaults.openclaw.rocks
         version: v1alpha1
         kind: OpenClawClusterDefaults
         displayName: OpenClaw Cluster Defaults
         description: Cluster-scoped singleton (named "cluster") whose spec is merged into every OpenClawInstance at reconcile time; per-instance fields always win.
+        specDescriptors:
+          - path: image
+            displayName: Image
+            description: Default container image configuration for instances that do not set their own
+          - path: runtimeDeps
+            displayName: Runtime Dependencies
+            description: Default init containers that install pnpm or Python for MCP servers and skills
+        resources:
+          - kind: OpenClawInstance
+            name: openclawinstances.openclaw.rocks
+            version: v1alpha1
   install:
     strategy: deployment
     spec:
