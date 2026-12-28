@@ -93,6 +93,27 @@ exit "$SCORECARD_STATUS"
                 self.assertTrue((csv.parent.parent / "metadata/annotations.yaml").is_file())
                 self.assertGreater(len(list(csv.parent.glob("openclaw.rocks_*.yaml"))), 0)
 
+    def test_each_catalog_grants_the_generated_permissions(self):
+        """The CSV is written by hand. OLM grants its rules and nothing else."""
+        def rules(path):
+            return yaml.safe_load((ROOT / "config" / path).read_text())["rules"]
+
+        manager = next(d for d in yaml.safe_load_all((ROOT / "config/manager/manager.yaml").read_text())
+                       if d["kind"] == "Deployment")["spec"]["template"]["spec"]["containers"][0]
+        self.maxDiff = None
+        for job in ["submit", "submit-redhat"]:
+            with self.subTest(job=job):
+                self.assertEqual(self.prepare(job, "v0.40.0").returncode, 0)
+                csv = next(self.root.glob("submission/operators/openclaw-operator/0.40.0/manifests/*.clusterserviceversion.yaml"))
+                spec = yaml.safe_load(csv.read_text())["spec"]["install"]["spec"]
+                account = spec["deployments"][0]["spec"]["template"]["spec"]["serviceAccountName"]
+                self.assertEqual(spec["clusterPermissions"], [{"serviceAccountName": account, "rules": rules("rbac/role.yaml")}],
+                                 "copy the rules of config/rbac/role.yaml into the CSV")
+                self.assertEqual(spec["permissions"], [{"serviceAccountName": account, "rules": rules("rbac/leader_election_role.yaml")}],
+                                 "copy the rules of config/rbac/leader_election_role.yaml into the CSV")
+                container = spec["deployments"][0]["spec"]["template"]["spec"]["containers"][0]
+                self.assertEqual((container["args"], container["env"]), (manager["args"], manager["env"]))
+
     def test_each_catalog_rejects_missing_or_malformed_digests(self):
         for job in ["submit", "submit-redhat"]:
             for digest, status in [("", "1"), (DIGEST, "1"), ("", "0"), ("null", "0"), ("sha256:abc", "0"), ("<html>504</html>", "0"), (DIGEST + "\nextra=garbage", "0"), (DIGEST + "\n" + DIGEST, "0")]:
