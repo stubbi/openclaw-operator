@@ -42,7 +42,7 @@ Enhancement suggestions are tracked as GitHub issues. When creating an enhanceme
 
 ### Prerequisites
 
-- Go 1.25+ (CI tests Go 1.25 and 1.27.4)
+- Go 1.26+ (CI tests Go 1.26 and 1.27.5)
 - Node.js 22+ (verified plugin installer tests)
 - Docker
 - kubectl
@@ -76,13 +76,19 @@ make lint
 directory under `bin/`. This keeps the linter's build toolchain independent of
 your installed Go version and replaces the old v1 tooling without a global
 installation. `make lint` and `make test` use your selected Go toolchain; for
-example, `GOTOOLCHAIN=go1.25.0 make lint test` checks the minimum Go version.
-CI, container builds, and releases use Go 1.27.4, the latest stable release at
-the time of this update. The module minimum remains Go 1.25.0.
+example, `GOTOOLCHAIN=go1.26.0 make lint test` checks the minimum Go version.
+CI, container builds, and releases use Go 1.27.5, the latest stable release at
+the time of this update. The module minimum is Go 1.26.0.
 
 `make lint` also runs `make test-lint-policy`, which checks that identifier naming
 and receiver-name consistency violations are rejected by the full repository
 configuration. CI runs these regression probes on both Go versions.
+
+The Security Scan job fails on any known HIGH or CRITICAL vulnerability in the
+dependencies. The policy is in `trivy.yaml`; run it locally with
+`trivy fs --config trivy.yaml .`. Update the dependency if a fix exists. If the
+vulnerable code is not reachable, add the finding to `.trivyignore.yaml` with the
+evidence and an expiry date.
 
 ### Running Locally
 

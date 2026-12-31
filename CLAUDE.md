@@ -5,7 +5,7 @@
 Go-based Kubernetes operator for managing OpenClaw instances, built with controller-runtime (kubebuilder). CRD API group is `openclaw.rocks`, version `v1alpha1`.
 
 - **Module:** `github.com/paperclipinc/openclaw-operator`
-- **Go version:** 1.25 minimum; 1.27.4 for CI, container builds, and releases
+- **Go version:** 1.26 minimum; 1.27.5 for CI, container builds, and releases
 - **GitHub:** `paperclipinc/openclaw-operator` (GHCR org: `paperclipinc`)
 
 ## Commands
@@ -166,9 +166,9 @@ All checks run on every push to main and every PR:
 
 | Job | What it does |
 |-----|-------------|
-| **Lint** | golangci-lint v2.15.0 on Go 1.25 and 1.27.4 |
-| **Test** | `make test` (unit + envtest integration) on Go 1.25 and 1.27.4 |
-| **Security Scan** | gosec + Trivy (CRITICAL/HIGH) |
+| **Lint** | golangci-lint v2.15.0 on Go 1.26 and 1.27.5 |
+| **Test** | `make test` (unit + envtest integration) on Go 1.26 and 1.27.5 |
+| **Security Scan** | gosec + Trivy; any CRITICAL/HIGH finding fails (policy in `trivy.yaml`, exceptions in `.trivyignore.yaml`, checked by `hack/test-security-scan.sh`) |
 | **Reconcile Guard** | Grep check preventing bare `r.Update()` on managed resources |
 | **Chart Image Repository** | Verifies the chart `image.repository` default points at the canonical `ghcr.io/paperclipinc` namespace (guards against the #536 stale-namespace regression) |
 | **Helm RBAC Sync** | Verifies Helm chart ClusterRole contains all kubebuilder RBAC permissions |
